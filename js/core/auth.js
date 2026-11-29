@@ -21,6 +21,11 @@ function profileValues(prefix) {
   if (!validCpf(profile.cpf)) throw Error('O CPF informado é inválido.');
   return profile;
 }
+function missingProfileFields(profile) {
+  return Object.entries({ nome:'nome', sobrenome:'sobrenome', nascimento:'data de nascimento', cpf:'CPF' })
+    .filter(([field]) => !profile?.[field])
+    .map(([, label]) => label);
+}
 async function initAuth(onReady) {
   const $ = id => document.getElementById(id);
   const db = window.granaDB;
@@ -44,6 +49,7 @@ async function initAuth(onReady) {
   $('registerForm').after(requestForm);
   const recoveryGate = () => {
     gate(); requestForm.hidden = true; document.querySelector('.auth-switch').hidden = true; $('loginForm').hidden = true; $('registerForm').hidden = true; recoveryForm.hidden = false;
+    $('profileBackBtn').hidden = true;
     $('authTitle').textContent = 'Redefina sua senha';
   };
   const message = (id, text) => { $(id).textContent = text; $(id).hidden = !text; };
@@ -56,6 +62,7 @@ async function initAuth(onReady) {
   });
   const mode = register => {
     if (completion || recovering) return;
+    $('profileBackBtn').hidden = true;
     requestForm.hidden = true; recoveryForm.hidden = true; document.querySelector('.auth-switch').hidden = false;
     $('authDesc').textContent = register ? 'Preencha seus dados para criar sua conta.' : 'Entre para acessar seu painel financeiro.';
     $('loginForm').hidden = register; $('registerForm').hidden = !register;
@@ -84,14 +91,16 @@ async function initAuth(onReady) {
     if (error) throw error;
     if (!data) throw Error('Perfil ausente. Solicite a execução do backfill de perfis no banco.');
     profile = data;
-    completion = !data.nome || !data.sobrenome || !data.nascimento || !data.cpf;
+    const missing = missingProfileFields(data);
+    completion = missing.length > 0;
     if (completion) {
+      $('profileBackBtn').hidden = false;
       requestForm.hidden = true; recoveryForm.hidden = true;
       document.querySelector('.auth-switch').hidden = true;
       $('loginForm').hidden = true; $('registerForm').hidden = false;
       $('registerForm').querySelector('[type=submit]').textContent = 'Salvar perfil';
       $('authTitle').textContent = 'Complete seu perfil';
-      $('authDesc').textContent = 'Salve seus dados para continuar.';
+      $('authDesc').textContent = `Sessão de ${user.email || 'sua conta'}. Falta preencher: ${missing.join(', ')}. Salve os dados para continuar.`;
       fill('register');
       for (const id of ['registerBirth', 'registerCpf']) {
         $(id).closest('.auth-field').hidden = false;
@@ -100,6 +109,7 @@ async function initAuth(onReady) {
       for (const id of ['registerEmail','registerPassword']) { $(id).closest('.auth-field').hidden = true; $(id).required = false; $(id).value = ''; }
       return;
     }
+    $('profileBackBtn').hidden = true;
     if (!activeId) {
       activeId = user.id;
       window.granaUserId = activeId;
@@ -128,6 +138,19 @@ async function initAuth(onReady) {
     $('resetEmail').focus();
   };
   $('resetBack').onclick = () => { mode(false); $('loginEmail').focus(); };
+  $('profileBackBtn').onclick = async () => {
+    const button = $('profileBackBtn');
+    button.disabled = true;
+    message('registerError', '');
+    try {
+      const {error} = await db.auth.signOut();
+      if (error) throw error;
+      location.reload();
+    } catch (error) {
+      message('registerError', errorText(error));
+      button.disabled = false;
+    }
+  };
   run(requestForm, 'resetError', async () => {
     message('resetStatus', '');
     if (!$('resetEmail').checkValidity()) throw Error('Informe um e-mail válido.');
@@ -190,4 +213,4 @@ async function initAuth(onReady) {
   try { const {data,error}=await db.auth.getSession(); if(error) throw error; await show(data.session); }
   catch(error) { message('loginError',errorText(error)); }
 }
-export { initAuth, validCpf, profileValues };
+export { initAuth, validCpf, profileValues, missingProfileFields };

@@ -11,6 +11,8 @@ assert(context.validCpf('52998224725'));
 assert(!context.validCpf('33333333333'));
 assert(!context.validCpf('52998224724'));
 assert.equal(context.profileValues('register').cpf,'52998224725');
+assert.deepEqual(Array.from(context.missingProfileFields({nome:'Maria',sobrenome:'Silva',nascimento:null,cpf:null})),['data de nascimento','CPF']);
+assert.equal(context.missingProfileFields({nome:'Maria',sobrenome:'Silva',nascimento:'2000-01-01',cpf:'52998224725'}).length,0);
 fields.registerBirth='2000-02-30'; assert.throws(()=>context.profileValues('register'));
 fields.registerBirth='2099-01-01'; assert.throws(()=>context.profileValues('register'));
 const data = new Map();

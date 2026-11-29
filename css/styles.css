@@ -359,6 +359,10 @@ body.sidebar-collapsed .main { margin-left: 64px; width: calc(100% - 64px); max-
 /* Acesso e recuperação de senha */
 .auth-forgot { display: block; margin: 16px auto 0; padding: 7px 12px; font-size: 12px; line-height: 1.4; }
 .auth-back { display: block; margin: 14px auto 0; padding: 8px 12px; font-size: 13px; }
+.auth-profile-back { display: inline-flex; align-items: center; gap: 3px; margin: -8px 0 16px -9px; padding: 7px 9px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 12px; }
+.auth-profile-back:hover, .auth-profile-back:focus-visible { color: var(--text); background: #9a6bff18; outline: none; }
+.auth-profile-back svg { width: 16px; height: 16px; }
+.auth-profile-back[hidden] { display: none; }
 .auth-status { margin: 14px 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .auth-submit { margin-top: 16px; }
 .auth-error { margin-top: 12px; }
