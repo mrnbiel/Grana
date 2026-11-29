@@ -123,8 +123,8 @@ function renderTransactions(tx) {
       <td>${fmtDate(t.date)}</td>
       <td class="${t.type === 'receita' ? 'pos' : 'neg'}">${t.type === 'receita' ? '+' : '−'} ${money(t.amount)}</td>
       <td class="rowactions">
-        ${t.fixedId || t.goalId ? '' : `<button onclick="openEditTx(${t.id})" title="Editar" aria-label="Editar lançamento">✎</button>`}
-        <button onclick="removeTx(${t.id})" title="Excluir" aria-label="Excluir lançamento">×</button>
+        ${t.fixedId || t.goalId || t.incomeFixedId || (t.databaseOrigin && t.databaseOrigin !== 'manual') ? '' : `<button onclick="openEditTx(${esc(JSON.stringify(t.id))})" title="Editar" aria-label="Editar lançamento">✎</button>`}
+        ${t.databaseOrigin && t.databaseOrigin !== 'manual' ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
       </td>
     </tr>`).join('') || '<tr><td colspan="4" class="empty">Nenhum lançamento encontrado com estes filtros.</td></tr>';
 }

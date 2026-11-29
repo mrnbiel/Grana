@@ -100,7 +100,19 @@ async function initAuth(onReady) {
       for (const id of ['registerEmail','registerPassword']) { $(id).closest('.auth-field').hidden = true; $(id).required = false; $(id).value = ''; }
       return;
     }
-    if (!activeId) { activeId = user.id; window.granaUserId = user.id; onReady(); }
+    if (!activeId) {
+      activeId = user.id;
+      window.granaUserId = activeId;
+      try { await onReady(); }
+      catch (error) {
+        if (ticket !== epoch) return;
+        activeId = null;
+        delete window.granaUserId;
+        mode(false);
+        throw error;
+      }
+    }
+    if (ticket !== epoch) return;
     $('profileName').textContent = data.nome + ' ' + data.sobrenome; $('profileEmail').textContent = user.email;
     $('authGate').hidden = true; $('profileBtn').hidden = false; document.body.classList.remove('auth-required');
   };

@@ -4,6 +4,7 @@ import { uid } from '../core/calculos.js';
 import { writeRecords } from '../core/backup.js';
 import { askConfirm } from '../core/dialogos.js';
 import { showPage, titles } from '../core/acoes.js';
+import { deleteTransaction } from '../core/transacoes.js';
 
 /* GRANA PLUS — módulos complementares isolados do código original. */
 function initCartoesOrcamentos() {
@@ -352,9 +353,11 @@ function initCartoesOrcamentos() {
     });
     return rows;
   }
-  function removePurchase(p) {
+  async function removePurchase(p) {
     const ids = Array.isArray(p.fixedIds) ? p.fixedIds : [];
     // Remove também os lançamentos gerados pelas parcelas, caso já tenham sido marcados como pagos.
+    const linkedTransactions = appState.data.transactions.filter(t => ids.includes(t.fixedId));
+    for (const transaction of linkedTransactions) await deleteTransaction(transaction);
     appState.data.transactions = appState.data.transactions.filter(t => !ids.includes(t.fixedId));
     appState.data.fixed = appState.data.fixed.filter(f => !ids.includes(f.id));
     state.purchases = state.purchases.filter(x => x.id !== p.id);
@@ -393,7 +396,10 @@ function initCartoesOrcamentos() {
         message: 'As parcelas correspondentes também serão removidas das despesas fixas.',
         detail: `${p.desc} · ${brl(p.amount)} · ${p.parts} parcela(s)`,
         confirmText: 'Excluir', danger: true
-      })) removePurchase(p);
+      })) {
+        try { await removePurchase(p); }
+        catch (error) { await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'A compra e as parcelas foram mantidas localmente.', single: true }); return; }
+      }
     } else if (action === 'invoice-toggle') {
       const key = String(id);
       state.paidInvoices = state.paidInvoices || [];

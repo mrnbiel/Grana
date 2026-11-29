@@ -13,11 +13,15 @@ import { initAuth } from './core/auth.js';
 import { initCartoesOrcamentos } from './features/cartoes-orcamentos.js';
 import { initCalendarioPrivacidadeExcel } from './features/calendario-privacidade-excel.js';
 import { initReceitasCategorias } from './features/receitas-categorias.js';
+import { appState, cacheState } from './core/estado.js';
+import { loadTransactions } from './core/transacoes.js';
 
-initAuth(() => {
+initAuth(async () => {
 installCompatibility();
 initCalculos();
 initEstado();
+appState.data.transactions = await loadTransactions(appState.data.transactions);
+cacheState();
 initBackup();
 initAcoes();
 initDialogos();

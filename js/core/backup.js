@@ -39,7 +39,7 @@ function validateBackup(input) {
   if (!obj(input)) fail();
   if (input.version !== undefined && (input.version !== 2 || input.format !== 'grana')) fail();
   const d = { transactions: input.transactions, fixed: input.fixed ?? [], goals: input.goals ?? [] };
-  list(d.transactions, t => id(t.id) && ['receita','despesa'].includes(t.type) && num(t.amount) && str(t.desc) && str(t.cat) && date(t.date) && (t.fixedId === undefined || id(t.fixedId)) && (t.incomeFixedId === undefined || id(t.incomeFixedId)) && (t.goalId === undefined || id(t.goalId)) && (t.goalContributionMonth === undefined || month(t.goalContributionMonth)));
+  list(d.transactions, t => (id(t.id) || /^legacy:[\w-]+:[\w-]+$/.test(String(t.id))) && ['receita','despesa'].includes(t.type) && num(t.amount) && str(t.desc) && str(t.cat) && date(t.date) && (t.fixedId === undefined || id(t.fixedId)) && (t.incomeFixedId === undefined || id(t.incomeFixedId)) && (t.goalId === undefined || id(t.goalId)) && (t.goalContributionMonth === undefined || month(t.goalContributionMonth)));
   list(d.fixed, f => id(f.id) && str(f.name) && str(f.cat) && num(f.amount) && day(f.due) && (f.start === undefined || month(f.start)) && flags(f.paid) && (f.cardPurchaseId === undefined || id(f.cardPurchaseId)));
   list(d.goals, g => id(g.id) && str(g.name) && num(g.target) && g.target > 0 && num(g.saved) && date(g.deadline) &&
     (g.contributions === undefined || (obj(g.contributions) && Object.entries(g.contributions).every(([key,value]) => month(key) && num(value)))));

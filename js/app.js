@@ -13,6 +13,205 @@ const userStorage = {
 };
 
 
+// Fonte: js/core/persistencia.js
+const SESSION_CHANGED = 'GRANA_SESSION_CHANGED';
+
+function persistenceError(message, cause) {
+  const error = new Error(message);
+  error.cause = cause;
+  error.code = cause?.code;
+  return error;
+}
+
+function createPersistence(db = window.granaDB) {
+  let epoch = 0;
+  let activeUserId = null;
+  const invalidate = () => { epoch += 1; activeUserId = null; };
+  db?.auth.onAuthStateChange((event, session) => {
+    if (event === 'SIGNED_OUT' || (activeUserId && session?.user?.id !== activeUserId)) invalidate();
+  });
+  async function context() {
+    if (!db) throw persistenceError('O Supabase não está disponível.');
+    const { data, error } = await db.auth.getSession();
+    if (error) throw persistenceError('Não foi possível validar sua sessão.', error);
+    const userId = data.session?.user?.id;
+    if (!userId) throw persistenceError('Sua sessão expirou. Entre novamente.', { code: 'AUTH_REQUIRED' });
+    if (activeUserId && activeUserId !== userId) invalidate();
+    activeUserId = userId;
+    return { userId, ticket: epoch };
+  }
+  const assertCurrent = ({ userId, ticket }) => {
+    if (ticket !== epoch || userId !== activeUserId || userId !== window.granaUserId) {
+      throw persistenceError('Sua sessão mudou durante a operação. Tente novamente.', { code: SESSION_CHANGED });
+    }
+  };
+  async function run(action, message) {
+    const ctx = await context();
+    assertCurrent(ctx);
+    const result = await action(ctx);
+    assertCurrent(ctx);
+    if (result?.error) throw persistenceError(message, result.error);
+    return result?.data;
+  }
+  return {
+    invalidate,
+    select(table, columns = '*', configure = query => query) {
+      return run(({ userId }) => configure(db.from(table).select(columns).eq('usuario_id', userId), userId), 'Não foi possível carregar os dados.');
+    },
+    insert(table, values, columns = '*') {
+      return run(({ userId }) => db.from(table).insert({ ...values, usuario_id: userId }).select(columns).single(), 'Não foi possível salvar os dados.');
+    },
+    update(table, id, values, columns = '*') {
+      return run(({ userId }) => db.from(table).update(values).eq('usuario_id', userId).eq('id', id).select(columns).single(), 'Não foi possível atualizar os dados.');
+    },
+    remove(table, id) {
+      return run(({ userId }) => db.from(table).delete().eq('usuario_id', userId).eq('id', id).select('id').maybeSingle(), 'Não foi possível excluir os dados.');
+    },
+    rpc(name, args) {
+      return run(({ userId }) => db.rpc(name, { ...args, conta: userId }), 'Não foi possível confirmar a gravação dos lançamentos.');
+    }
+  };
+}
+
+const persistence = createPersistence();
+
+
+// Fonte: js/core/categorias-persistencia.js
+
+let categoryCache = [];
+const keyOf = (tipo, nome) => `${tipo}\u0000${nome}`;
+
+async function loadCategories() {
+  categoryCache = await persistence.select('categorias', 'id,nome,tipo,ativa', query => query.order('nome')) || [];
+  return categoryCache;
+}
+
+async function ensureCategory(tipo, nome) {
+  if (!['receita', 'despesa'].includes(tipo) || !String(nome || '').trim()) throw Error('Categoria inválida.');
+  const normalizedName = String(nome).trim();
+  let found = categoryCache.find(item => keyOf(item.tipo, item.nome) === keyOf(tipo, normalizedName));
+  if (found) return found;
+  try {
+    found = await persistence.insert('categorias', { nome: normalizedName, tipo, padrao: false, ativa: true }, 'id,nome,tipo,ativa');
+    categoryCache.push(found);
+    return found;
+  } catch (error) {
+    if (error.code !== '23505') throw error;
+    await loadCategories();
+    found = categoryCache.find(item => keyOf(item.tipo, item.nome) === keyOf(tipo, normalizedName));
+    if (!found) throw error;
+    return found;
+  }
+}
+
+const categoryNameById = id => categoryCache.find(item => item.id === id)?.nome;
+
+
+// Fonte: js/core/transacoes.js
+
+const TABLE = 'transacoes';
+const COLUMNS = 'id,origem_id,categoria_id,tipo,descricao,valor,data_transacao,observacao,origem,recorrencia_mes_id,parcela_id,aporte_id,metadados,criado_em,atualizado_em';
+let remoteSnapshot = [];
+const clone = value => JSON.parse(JSON.stringify(value));
+const validDate = value => {
+  if (!/^\d{4}-(0[1-9]|1[0-2])-([0-2]\d|3[01])$/.test(value || '')) return false;
+  const date = new Date(value + 'T12:00:00Z');
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+};
+const validTransaction = tx => tx && ['receita', 'despesa'].includes(tx.type) && Number.isFinite(Number(tx.amount)) && Number(tx.amount) > 0 && typeof tx.desc === 'string' && !!tx.desc.trim() && typeof tx.cat === 'string' && !!tx.cat.trim() && validDate(tx.date);
+
+function deviceId() {
+  let id = userStorage.getItem('transacoes_dispositivo_id');
+  if (!id) { id = crypto.randomUUID(); userStorage.setItem('transacoes_dispositivo_id', id); }
+  return id;
+}
+function stableOrigin(tx) {
+  const current = String(tx.originId || tx.id || '');
+  return /^(tx_|legacy:)/.test(current) ? current : `legacy:${deviceId()}:${current}`;
+}
+function toRow(tx) {
+  const known = new Set(['id','originId','remoteId','categoryId','type','amount','desc','cat','date','note','databaseOrigin','recurrenceMonthId','installmentId','contributionId','categoria_nome']);
+  return {
+    origem_id: stableOrigin(tx), categoria_id: tx.categoryId || null, tipo: tx.type,
+    descricao: tx.desc.trim(), valor: Math.round(Number(tx.amount) * 100) / 100,
+    data_transacao: tx.date, observacao: tx.note || null, origem: tx.databaseOrigin || 'manual',
+    recorrencia_mes_id: tx.recurrenceMonthId || null, parcela_id: tx.installmentId || null,
+    aporte_id: tx.contributionId || null,
+    metadados: { categoria_nome: tx.cat, ...Object.fromEntries(Object.entries(tx).filter(([key, value]) => !known.has(key) && value !== undefined)) }
+  };
+}
+function fromRow(row) {
+  return {
+    ...(row.metadados || {}),
+    id: row.origem_id || `remote-${row.id}`, originId: row.origem_id,
+    type: row.tipo, amount: Number(row.valor), desc: row.descricao,
+    cat: categoryNameById(row.categoria_id) || row.metadados?.categoria_nome || 'Outros',
+    categoryId: row.categoria_id, date: row.data_transacao, note: row.observacao || '',
+    databaseOrigin: row.origem, recurrenceMonthId: row.recorrencia_mes_id,
+    installmentId: row.parcela_id, contributionId: row.aporte_id,
+    remoteId: row.id
+  };
+}
+function cache(data) {
+  try {
+    const saved = JSON.parse(userStorage.getItem('vertice_data') || '{}');
+    userStorage.setItem('vertice_data', JSON.stringify({ ...saved, transactions: data }));
+  } catch (_) {
+    // O Supabase continua sendo a fonte principal; falha do cache não invalida a carga remota.
+  }
+}
+async function loadTransactions(localTransactions = []) {
+  const candidates = localTransactions.filter(tx => !tx?.remoteId);
+  if (candidates.length && !userStorage.getItem('transacoes_backup_pre_supabase_v1')) {
+    userStorage.setItem('transacoes_backup_pre_supabase_v1', JSON.stringify({ criadoEm: new Date().toISOString(), transactions: clone(candidates) }));
+  }
+  if (candidates.some(tx => !validTransaction(tx) || !/^[\w:-]+$/.test(String(tx.id ?? '')))) {
+    throw Error('Há lançamentos locais inválidos. Um backup foi preservado e nenhum deles foi importado.');
+  }
+  const validLocal = candidates.map(tx => ({ ...tx, originId: stableOrigin(tx) }));
+  if (new Set(validLocal.map(tx => tx.originId)).size !== validLocal.length) {
+    throw Error('Há identificadores repetidos nos lançamentos locais. O backup foi preservado para revisão.');
+  }
+  await loadCategories();
+  for (const tx of validLocal) tx.categoryId = (await ensureCategory(tx.type, tx.cat)).id;
+  if (validLocal.length) await persistence.rpc('migrar_transacoes_locais', { registros: validLocal.map(toRow) });
+  const rows = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = await persistence.select(TABLE, COLUMNS, query => query
+      .order('data_transacao', { ascending: false }).order('id').range(offset, offset + 99));
+    rows.push(...page);
+    if (page.length < 100) break;
+  }
+  remoteSnapshot = rows.map(fromRow);
+  cache(remoteSnapshot);
+  return clone(remoteSnapshot);
+}
+async function createTransaction(tx) {
+  if (!validTransaction(tx)) throw Error('Confira tipo, descrição, valor, data e categoria.');
+  const originId = tx.originId || `tx_${crypto.randomUUID()}`;
+  const categoryId = (await ensureCategory(tx.type, tx.cat)).id;
+  await persistence.rpc('migrar_transacoes_locais', { registros: [toRow({ ...tx, originId, categoryId })] });
+  const [row] = await persistence.select(TABLE, COLUMNS, query => query.eq('origem_id', originId));
+  if (!row) throw Error('Este lançamento já foi excluído. Inicie um novo lançamento.');
+  const saved = fromRow(row); remoteSnapshot.push(saved); return saved;
+}
+async function updateTransaction(tx) {
+  if (!validTransaction(tx) || !tx.remoteId) throw Error('Este lançamento ainda não foi carregado do Supabase.');
+  if (tx.databaseOrigin && tx.databaseOrigin !== 'manual') throw Error('Lançamentos derivados devem ser alterados no módulo de origem.');
+  const categoryId = (await ensureCategory(tx.type, tx.cat)).id;
+  const { origem_id, origem, recorrencia_mes_id, parcela_id, aporte_id, ...values } =
+    toRow({ ...tx, categoryId });
+  const row = await persistence.update(TABLE, tx.remoteId, values, COLUMNS);
+  const saved = fromRow(row); remoteSnapshot = remoteSnapshot.map(item => item.remoteId === saved.remoteId ? saved : item); return saved;
+}
+async function deleteTransaction(tx) {
+  if (!tx?.remoteId) throw Error('Este lançamento ainda não foi carregado do Supabase.');
+  if (tx.databaseOrigin && tx.databaseOrigin !== 'manual') throw Error('Exclua este lançamento pelo módulo de origem.');
+  await persistence.remove(TABLE, tx.remoteId); remoteSnapshot = remoteSnapshot.filter(item => item.remoteId !== tx.remoteId);
+}
+const getRemoteSnapshot = () => clone(remoteSnapshot);
+
+
 // Fonte: js/core/calculos.js
 
 
@@ -210,6 +409,11 @@ try {
 } catch (e) {/* dados corrompidos: começa vazio */}
 }
 
+function cacheState() {
+  try { userStorage.setItem('vertice_data', JSON.stringify(appState.data)); }
+  catch (_) {/* cache opcional: a persistência financeira principal é remota */}
+}
+
 
 
 // Fonte: js/core/backup.js
@@ -251,7 +455,7 @@ function validateBackup(input) {
   if (!obj(input)) fail();
   if (input.version !== undefined && (input.version !== 2 || input.format !== 'grana')) fail();
   const d = { transactions: input.transactions, fixed: input.fixed ?? [], goals: input.goals ?? [] };
-  list(d.transactions, t => id(t.id) && ['receita','despesa'].includes(t.type) && num(t.amount) && str(t.desc) && str(t.cat) && date(t.date) && (t.fixedId === undefined || id(t.fixedId)) && (t.incomeFixedId === undefined || id(t.incomeFixedId)) && (t.goalId === undefined || id(t.goalId)) && (t.goalContributionMonth === undefined || month(t.goalContributionMonth)));
+  list(d.transactions, t => (id(t.id) || /^legacy:[\w-]+:[\w-]+$/.test(String(t.id))) && ['receita','despesa'].includes(t.type) && num(t.amount) && str(t.desc) && str(t.cat) && date(t.date) && (t.fixedId === undefined || id(t.fixedId)) && (t.incomeFixedId === undefined || id(t.incomeFixedId)) && (t.goalId === undefined || id(t.goalId)) && (t.goalContributionMonth === undefined || month(t.goalContributionMonth)));
   list(d.fixed, f => id(f.id) && str(f.name) && str(f.cat) && num(f.amount) && day(f.due) && (f.start === undefined || month(f.start)) && flags(f.paid) && (f.cardPurchaseId === undefined || id(f.cardPurchaseId)));
   list(d.goals, g => id(g.id) && str(g.name) && num(g.target) && g.target > 0 && num(g.saved) && date(g.deadline) &&
     (g.contributions === undefined || (obj(g.contributions) && Object.entries(g.contributions).every(([key,value]) => month(key) && num(value)))));
@@ -324,7 +528,9 @@ function fillCats() {
 
 function fillFilterCats() {
   const type = $('filterType').value;
-  const list = orderedCategories(type === 'todos' ? [...new Set([...categories.receita, ...categories.despesa])] : categories[type]);
+  const configured = type === 'todos' ? [...categories.receita, ...categories.despesa] : categories[type];
+  const used = appState.data.transactions.filter(t => type === 'todos' || t.type === type).map(t => t.cat);
+  const list = orderedCategories([...new Set([...configured, ...used])]);
   const previous = $('filterCat').value;
   $('filterCat').innerHTML = '<option value="todas">Todas as categorias</option>' + list.map(c => `<option>${esc(c)}</option>`).join('');
   $('filterCat').value = list.includes(previous) ? previous : 'todas';
@@ -339,14 +545,14 @@ function closeModal(id) {
 }
 
 function fillEditCats(selected) {
-  const list = orderedCategories(categories[$('editType').value]);
+  const list = orderedCategories([...new Set([...categories[$('editType').value], selected].filter(Boolean))]);
   $('editCat').innerHTML = list.map(c => `<option>${esc(c)}</option>`).join('');
   if (list.includes(selected)) $('editCat').value = selected;
 }
 
 function openEditTx(id) {
   const t = appState.data.transactions.find(x => x.id === id);
-  if (!t || t.fixedId || t.goalId) return; // pagamentos vinculados são editados em sua origem
+  if (!t || t.fixedId || t.goalId || (t.databaseOrigin && t.databaseOrigin !== 'manual')) return; // pagamentos vinculados são editados em sua origem
   appState.editingTxId = id;
   $('editType').value = t.type;
   fillEditCats(t.cat);
@@ -369,6 +575,12 @@ async function removeTx(id) {
   });
   if (!okTx) return;
   const t = appState.data.transactions.find(x => x.id === id);
+  if (!t) return;
+  try { await deleteTransaction(t); }
+  catch (error) {
+    await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'O lançamento foi mantido. Confira a conexão e tente novamente.', single: true });
+    return;
+  }
   // Se era o pagamento de uma conta fixa, desmarca o "pago" dela
   if (t && t.fixedId) {
     const f = appState.data.fixed.find(x => x.id === t.fixedId);
@@ -386,15 +598,20 @@ async function removeTx(id) {
   save();
 }
 
-function markFixed(id, checked) {
+async function markFixed(id, checked) {
   const key = selectedMonth();
   const f = appState.data.fixed.find(x => x.id === id);
   if (!f) return;
   f.paid = f.paid || {};
-  appState.data.transactions = appState.data.transactions.filter(t => !(t.fixedId === id && t.date.slice(0, 7) === key));
+  const existing = appState.data.transactions.find(t => t.fixedId === id && t.date.slice(0, 7) === key);
+  if (existing && !checked) {
+    try { await deleteTransaction(existing); }
+    catch (error) { await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'O pagamento foi mantido.', single: true }); return; }
+  }
+  if (checked && existing) { f.paid[key] = true; save(); return; }
+  appState.data.transactions = appState.data.transactions.filter(t => t !== existing);
   if (checked) {
-    f.paid[key] = true;
-    appState.data.transactions.push({
+    const draft = {
       id: uid(),
       type: 'despesa',
       amount: f.amount,
@@ -403,7 +620,9 @@ function markFixed(id, checked) {
       date: dueDate(key, f.due),
       kind: 'fixo',
       fixedId: id
-    });
+    };
+    try { appState.data.transactions.push(await createTransaction(draft)); f.paid[key] = true; }
+    catch (error) { await askConfirm({ title: 'Não foi possível registrar', message: error.message, detail: 'A conta continua pendente.', single: true }); return; }
   } else {
     delete f.paid[key];
   }
@@ -420,9 +639,15 @@ async function removeFixed(id) {
     danger: true
   });
   if (!okFx) return;
-  appState.data.transactions.forEach(t => {
-    if (t.fixedId === id) delete t.fixedId;
-  });
+  const linked = appState.data.transactions.filter(t => t.fixedId === id);
+  try {
+    for (const transaction of linked) {
+      const { fixedId, ...draft } = transaction;
+      const updated = await updateTransaction(draft);
+      delete transaction.fixedId;
+      Object.assign(transaction, updated);
+    }
+  } catch (error) { await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'A despesa fixa foi mantida.', single: true }); return; }
   appState.data.fixed = appState.data.fixed.filter(x => x.id !== id);
   save();
 }
@@ -455,19 +680,19 @@ function fillGoalContributionAmount() {
   $('contributionAmount').value = goal?.contributions?.[month] ?? '';
 }
 
-function saveGoalContribution(goal, month, amount) {
+async function saveGoalContribution(goal, month, amount) {
   goal.contributions = goal.contributions || {};
   const previous = Number(goal.contributions[month] || 0);
   goal.contributions[month] = amount;
   goal.saved = Math.max(0, Number(goal.saved || 0) + amount - previous);
   const existing = appState.data.transactions.find(t => t.goalId === goal.id && t.goalContributionMonth === month);
   if (amount === 0) {
+    if (existing) await deleteTransaction(existing);
     appState.data.transactions = appState.data.transactions.filter(t => t !== existing);
   } else if (existing) {
-    existing.amount = amount;
-    existing.date = dueDate(month, new Date().getDate());
+    Object.assign(existing, await updateTransaction({ ...existing, amount, date: dueDate(month, new Date().getDate()) }));
   } else {
-    appState.data.transactions.push({id:uid(),type:'despesa',amount,desc:`Aporte mensal - ${goal.name}`,cat:'Investimento',date:dueDate(month,new Date().getDate()),kind:'variavel',goalId:goal.id,goalContributionMonth:month});
+    appState.data.transactions.push(await createTransaction({id:uid(),type:'despesa',amount,desc:`Aporte mensal - ${goal.name}`,cat:'Investimento',date:dueDate(month,new Date().getDate()),kind:'variavel',goalId:goal.id,goalContributionMonth:month}));
   }
   save();
 }
@@ -480,7 +705,7 @@ async function addGoalMonthly(id) {
   const amount = Math.round(plan.monthly * 100) / 100;
   if (!(amount > 0)) return;
   const confirmed = await askConfirm({title:'Adicionar aporte mensal',message:'Registrar o valor mensal planejado como despesa variável?',detail:`${goal.name} · ${month} · ${money(amount)}`,confirmText:'Adicionar'});
-  if (confirmed) saveGoalContribution(goal, month, amount);
+  if (confirmed) await saveGoalContribution(goal, month, amount);
 }
 
 function previewGoal() {
@@ -546,9 +771,13 @@ $('filterClear').onclick = () => {
   fillFilterCats();
   render();
 };
-$('txForm').onsubmit = e => {
+let pendingCreation;
+$('txForm').onsubmit = async e => {
   e.preventDefault();
-  appState.data.transactions.push({
+  const button = e.submitter || e.target.querySelector('[type=submit]');
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  const draft = {
     id: uid(),
     type: $('txType').value,
     amount: cents($('txAmount').value) / 100,
@@ -557,27 +786,34 @@ $('txForm').onsubmit = e => {
     date: $('txDate').value,
     kind: 'variavel',
     note: $('txNote').value
-  });
-  e.target.reset();
-  $('txDate').value = today();
-  fillCats();
-  save();
+  };
+  const signature = JSON.stringify({ ...draft, id: undefined });
+  if (pendingCreation?.signature !== signature) pendingCreation = { signature, originId: `tx_${crypto.randomUUID()}` };
+  try {
+    const saved = await createTransaction({ ...draft, originId: pendingCreation.originId });
+    pendingCreation = undefined;
+    appState.data.transactions.push(saved);
+    e.target.reset(); $('txDate').value = today(); fillCats(); save();
+  } catch (error) {
+    await askConfirm({ title: 'Não foi possível salvar', message: error.message, detail: 'Os dados digitados foram preservados para uma nova tentativa.', single: true });
+  } finally { if (button) button.disabled = false; }
 };
 $('editType').addEventListener('change', () => fillEditCats($('editCat').value));
-$('editTxForm').onsubmit = e => {
+$('editTxForm').onsubmit = async e => {
   e.preventDefault();
   const t = appState.data.transactions.find(x => x.id === appState.editingTxId);
   const amount = cents($('editAmount').value) / 100;
   if (!t || amount <= 0) return;
-  t.type = $('editType').value;
-  t.kind = t.type === 'receita' ? 'variavel' : t.kind || 'variavel';
-  t.amount = amount;
-  t.desc = $('editDesc').value.trim();
-  t.cat = $('editCat').value;
-  t.date = $('editDate').value;
-  t.note = $('editNote').value;
-  closeModal('txModal');
-  save();
+  const draft = { ...t, type: $('editType').value, amount, desc: $('editDesc').value.trim(), cat: $('editCat').value, date: $('editDate').value, note: $('editNote').value };
+  draft.kind = draft.type === 'receita' ? 'variavel' : draft.kind || 'variavel';
+  const button = e.submitter || e.target.querySelector('[type=submit]');
+  if (button) button.disabled = true;
+  try {
+    const saved = await updateTransaction(draft);
+    Object.assign(t, saved); closeModal('txModal'); save();
+  } catch (error) {
+    await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'As alterações continuam no formulário para uma nova tentativa.', single: true });
+  } finally { if (button) button.disabled = false; }
 };
 $('fixedForm').onsubmit = e => {
   e.preventDefault();
@@ -622,14 +858,14 @@ $('fixedEditForm').onsubmit = e => {
   closeModal('fixedEditModal');
   save();
 };
-$('goalContributionForm').onsubmit = e => {
+$('goalContributionForm').onsubmit = async e => {
   e.preventDefault();
   const goal = appState.data.goals.find(item => String(item.id) === $('contributionGoalId').value);
   const month = $('contributionMonth').value;
   const amount = Number($('contributionAmount').value);
   if (!goal || !/^\d{4}-\d{2}$/.test(month) || !(amount >= 0)) return;
-  closeModal('goalContributionModal');
-  saveGoalContribution(goal, month, amount);
+  try { await saveGoalContribution(goal, month, amount); closeModal('goalContributionModal'); }
+  catch (error) { await askConfirm({ title: 'Não foi possível salvar', message: error.message, detail: 'Os dados foram mantidos para uma nova tentativa.', single: true }); }
 };
 $('contributionMonth').addEventListener('change', fillGoalContributionAmount);
 ['editGoalTarget', 'editGoalSaved', 'editGoalDeadline'].forEach(id => $(id).addEventListener('input', previewEditGoal));
@@ -1540,8 +1776,8 @@ function renderTransactions(tx) {
       <td>${fmtDate(t.date)}</td>
       <td class="${t.type === 'receita' ? 'pos' : 'neg'}">${t.type === 'receita' ? '+' : '−'} ${money(t.amount)}</td>
       <td class="rowactions">
-        ${t.fixedId || t.goalId ? '' : `<button onclick="openEditTx(${t.id})" title="Editar" aria-label="Editar lançamento">✎</button>`}
-        <button onclick="removeTx(${t.id})" title="Excluir" aria-label="Excluir lançamento">×</button>
+        ${t.fixedId || t.goalId || t.incomeFixedId || (t.databaseOrigin && t.databaseOrigin !== 'manual') ? '' : `<button onclick="openEditTx(${esc(JSON.stringify(t.id))})" title="Editar" aria-label="Editar lançamento">✎</button>`}
+        ${t.databaseOrigin && t.databaseOrigin !== 'manual' ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
       </td>
     </tr>`).join('') || '<tr><td colspan="4" class="empty">Nenhum lançamento encontrado com estes filtros.</td></tr>';
 }
@@ -1814,7 +2050,19 @@ async function initAuth(onReady) {
       for (const id of ['registerEmail','registerPassword']) { $(id).closest('.auth-field').hidden = true; $(id).required = false; $(id).value = ''; }
       return;
     }
-    if (!activeId) { activeId = user.id; window.granaUserId = user.id; onReady(); }
+    if (!activeId) {
+      activeId = user.id;
+      window.granaUserId = activeId;
+      try { await onReady(); }
+      catch (error) {
+        if (ticket !== epoch) return;
+        activeId = null;
+        delete window.granaUserId;
+        mode(false);
+        throw error;
+      }
+    }
+    if (ticket !== epoch) return;
     $('profileName').textContent = data.nome + ' ' + data.sobrenome; $('profileEmail').textContent = user.email;
     $('authGate').hidden = true; $('profileBtn').hidden = false; document.body.classList.remove('auth-required');
   };
@@ -2243,9 +2491,11 @@ function initCartoesOrcamentos() {
     });
     return rows;
   }
-  function removePurchase(p) {
+  async function removePurchase(p) {
     const ids = Array.isArray(p.fixedIds) ? p.fixedIds : [];
     // Remove também os lançamentos gerados pelas parcelas, caso já tenham sido marcados como pagos.
+    const linkedTransactions = appState.data.transactions.filter(t => ids.includes(t.fixedId));
+    for (const transaction of linkedTransactions) await deleteTransaction(transaction);
     appState.data.transactions = appState.data.transactions.filter(t => !ids.includes(t.fixedId));
     appState.data.fixed = appState.data.fixed.filter(f => !ids.includes(f.id));
     state.purchases = state.purchases.filter(x => x.id !== p.id);
@@ -2284,7 +2534,10 @@ function initCartoesOrcamentos() {
         message: 'As parcelas correspondentes também serão removidas das despesas fixas.',
         detail: `${p.desc} · ${brl(p.amount)} · ${p.parts} parcela(s)`,
         confirmText: 'Excluir', danger: true
-      })) removePurchase(p);
+      })) {
+        try { await removePurchase(p); }
+        catch (error) { await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'A compra e as parcelas foram mantidas localmente.', single: true }); return; }
+      }
     } else if (action === 'invoice-toggle') {
       const key = String(id);
       state.paidInvoices = state.paidInvoices || [];
@@ -2691,16 +2944,21 @@ function initReceitasCategorias() {
     const item = incomeFixed.find(x => x.id === id);
     if (item && item.received) { delete item.received[month]; saveIncome(); }
   };
-  window.granaToggleIncomeFixed = function (id, checked) {
+  window.granaToggleIncomeFixed = async function (id, checked) {
     const item = incomeFixed.find(x => x.id === id);
     if (!item) return;
     const m = monthKey();
     item.received = item.received || {};
     if (!Array.isArray(appState.data.transactions)) appState.data.transactions = [];
-    appState.data.transactions = appState.data.transactions.filter(t => !(t.incomeFixedId === id && String(t.date).slice(0, 7) === m));
+    const existing = appState.data.transactions.find(t => t.incomeFixedId === id && String(t.date).slice(0, 7) === m);
+    if (existing && !checked) {
+      try { await deleteTransaction(existing); }
+      catch (error) { await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'O recebimento foi mantido.', single: true }); renderIncomeFixed(); return; }
+    }
+    if (checked && existing) { item.received[m] = true; saveIncome(); renderIncomeFixed(); return; }
+    appState.data.transactions = appState.data.transactions.filter(t => t !== existing);
     if (checked) {
-      item.received[m] = true;
-      appState.data.transactions.push({
+      const draft = {
         id: Date.now() + Math.floor(Math.random() * 10000),
         type: 'receita',
         amount: Number(item.amount),
@@ -2709,7 +2967,9 @@ function initReceitasCategorias() {
         date: dueDay(m, item.due),
         kind: 'fixo',
         incomeFixedId: id
-      });
+      };
+      try { appState.data.transactions.push(await createTransaction(draft)); item.received[m] = true; }
+      catch (error) { await askConfirm({ title: 'Não foi possível registrar', message: error.message, detail: 'A receita continua pendente.', single: true }); renderIncomeFixed(); return; }
     } else delete item.received[m];
     saveIncome();
     save();
@@ -2726,9 +2986,15 @@ function initReceitasCategorias() {
       danger: true
     });
     if (!proceed) return;
-    appState.data.transactions.forEach(t => {
-      if (t.incomeFixedId === id) delete t.incomeFixedId;
-    });
+    const linked = appState.data.transactions.filter(t => t.incomeFixedId === id);
+    try {
+      for (const transaction of linked) {
+        const { incomeFixedId, ...draft } = transaction;
+        const updated = await updateTransaction(draft);
+        delete transaction.incomeFixedId;
+        Object.assign(transaction, updated);
+      }
+    } catch (error) { await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'A receita fixa foi mantida.', single: true }); return; }
     incomeFixed = incomeFixed.filter(x => x.id !== id);
     saveIncome();
     save();
@@ -2832,10 +3098,12 @@ function installCompatibility() {
 
 // Fonte: js/main.js
 
-initAuth(() => {
+initAuth(async () => {
 installCompatibility();
 initCalculos();
 initEstado();
+appState.data.transactions = await loadTransactions(appState.data.transactions);
+cacheState();
 initBackup();
 initAcoes();
 initDialogos();

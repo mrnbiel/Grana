@@ -70,4 +70,9 @@ try {
 } catch (e) {/* dados corrompidos: começa vazio */}
 }
 
-export { $, R, money, today, monthNow, esc, fmtDate, categories, orderedCategories, appState, save, selectedMonth, monthTx, initEstado };
+function cacheState() {
+  try { userStorage.setItem('vertice_data', JSON.stringify(appState.data)); }
+  catch (_) {/* cache opcional: a persistência financeira principal é remota */}
+}
+
+export { $, R, money, today, monthNow, esc, fmtDate, categories, orderedCategories, appState, save, cacheState, selectedMonth, monthTx, initEstado };

@@ -3,6 +3,7 @@ import { appState, categories, orderedCategories, save, selectedMonth } from '..
 import { fillCats, fillFilterCats } from '../core/acoes.js';
 import { askConfirm } from '../core/dialogos.js';
 import { registerRenderHook } from '../core/renderizacao.js';
+import { createTransaction, deleteTransaction, updateTransaction } from '../core/transacoes.js';
 
 /* GRANA — receitas fixas e categorias personalizadas (módulo complementar) */
 function initReceitasCategorias() {
@@ -77,16 +78,21 @@ function initReceitasCategorias() {
     const item = incomeFixed.find(x => x.id === id);
     if (item && item.received) { delete item.received[month]; saveIncome(); }
   };
-  window.granaToggleIncomeFixed = function (id, checked) {
+  window.granaToggleIncomeFixed = async function (id, checked) {
     const item = incomeFixed.find(x => x.id === id);
     if (!item) return;
     const m = monthKey();
     item.received = item.received || {};
     if (!Array.isArray(appState.data.transactions)) appState.data.transactions = [];
-    appState.data.transactions = appState.data.transactions.filter(t => !(t.incomeFixedId === id && String(t.date).slice(0, 7) === m));
+    const existing = appState.data.transactions.find(t => t.incomeFixedId === id && String(t.date).slice(0, 7) === m);
+    if (existing && !checked) {
+      try { await deleteTransaction(existing); }
+      catch (error) { await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'O recebimento foi mantido.', single: true }); renderIncomeFixed(); return; }
+    }
+    if (checked && existing) { item.received[m] = true; saveIncome(); renderIncomeFixed(); return; }
+    appState.data.transactions = appState.data.transactions.filter(t => t !== existing);
     if (checked) {
-      item.received[m] = true;
-      appState.data.transactions.push({
+      const draft = {
         id: Date.now() + Math.floor(Math.random() * 10000),
         type: 'receita',
         amount: Number(item.amount),
@@ -95,7 +101,9 @@ function initReceitasCategorias() {
         date: dueDay(m, item.due),
         kind: 'fixo',
         incomeFixedId: id
-      });
+      };
+      try { appState.data.transactions.push(await createTransaction(draft)); item.received[m] = true; }
+      catch (error) { await askConfirm({ title: 'Não foi possível registrar', message: error.message, detail: 'A receita continua pendente.', single: true }); renderIncomeFixed(); return; }
     } else delete item.received[m];
     saveIncome();
     save();
@@ -112,9 +120,15 @@ function initReceitasCategorias() {
       danger: true
     });
     if (!proceed) return;
-    appState.data.transactions.forEach(t => {
-      if (t.incomeFixedId === id) delete t.incomeFixedId;
-    });
+    const linked = appState.data.transactions.filter(t => t.incomeFixedId === id);
+    try {
+      for (const transaction of linked) {
+        const { incomeFixedId, ...draft } = transaction;
+        const updated = await updateTransaction(draft);
+        delete transaction.incomeFixedId;
+        Object.assign(transaction, updated);
+      }
+    } catch (error) { await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'A receita fixa foi mantida.', single: true }); return; }
     incomeFixed = incomeFixed.filter(x => x.id !== id);
     saveIncome();
     save();
