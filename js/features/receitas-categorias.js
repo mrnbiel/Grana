@@ -219,6 +219,7 @@ function initReceitasCategorias({ conflicts = [], income = [], recurrenceConflic
     };
   }
   addCategoryShortcut($('txCat'), 'lancamentos', () => $('txType').value);
+  addCategoryShortcut($('fixedCat'), 'fixos', () => 'despesa');
   addCategoryShortcut($('incomeFixedCat'), 'fixos', () => 'receita');
 
   function renderCustomCategoryList() {
