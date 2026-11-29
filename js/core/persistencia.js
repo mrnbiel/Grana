@@ -52,7 +52,7 @@ function createPersistence(db = window.granaDB) {
       return run(({ userId }) => db.from(table).delete().eq('usuario_id', userId).eq('id', id).select('id').maybeSingle(), 'Não foi possível excluir os dados.');
     },
     rpc(name, args) {
-      return run(({ userId }) => db.rpc(name, { ...args, conta: userId }), 'Não foi possível confirmar a gravação dos lançamentos.');
+      return run(({ userId }) => db.rpc(name, { ...args, conta: userId }), 'Não foi possível confirmar a operação no Supabase.');
     }
   };
 }

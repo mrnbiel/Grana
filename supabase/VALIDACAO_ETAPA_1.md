@@ -12,7 +12,9 @@ Este roteiro deve ser executado primeiro em um projeto Supabase de teste, sem da
 
 ## Verificações SQL
 
-Execute como administrador apenas para inspecionar configuração, nunca para simular o acesso do frontend:
+Após aplicar a migração, execute `teste_etapa_1.sql` como um bloco no SQL Editor do projeto de teste. Ele precisa de uma conta já cadastrada, usa um lançamento fictício e encerra com `ROLLBACK`. O resultado esperado é uma linha que começa com `PASSOU`. O teste usa identidades simuladas no PostgreSQL. Para cobrir também login e autenticação via navegador, siga os cenários manuais abaixo.
+
+Use as consultas abaixo para inspecionar a configuração. O roteiro acima muda para o papel `authenticated` antes de testar o acesso aos registros.
 
 ```sql
 select schemaname, tablename, policyname, roles, cmd, qual, with_check

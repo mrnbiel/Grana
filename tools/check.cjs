@@ -27,9 +27,9 @@ const txContext = vm.createContext({
   window:{granaUserId:'user-a'}, crypto:{randomUUID:()=> 'device-1'},
   localStorage:{getItem:key=>txData.get(key)??null,setItem:(key,value)=>txData.set(key,value),removeItem:key=>txData.delete(key)}
 });
-const txSources = ['js/core/armazenamento.js','js/core/persistencia.js','js/core/categorias-persistencia.js','js/core/transacoes.js']
+const txSources = ['js/core/armazenamento.js','js/core/persistencia.js','js/core/categorias-persistencia.js','js/core/transacoes.js','js/core/recorrencias.js']
   .map(file=>stripModules(fs.readFileSync(path.join(root,file),'utf8'))).join('\n');
-vm.runInContext(txSources+'\nthis.txApi={validTransaction,toRow,fromRow};',txContext);
+vm.runInContext(txSources+'\nthis.txApi={validTransaction,toRow,fromRow,createPersistence,serializeRecurrence,linkRecurringTransactions};',txContext);
 const localTx={id:123,type:'despesa',amount:10.25,desc:'Mercado',cat:'Alimentação',date:'2026-11-26',fixedId:9};
 assert(txContext.txApi.validTransaction(localTx));
 assert(!txContext.txApi.validTransaction({...localTx,amount:0}));
@@ -52,6 +52,25 @@ const sql=fs.readFileSync(path.join(root,'supabase/migrations/202611290001_trans
 assert(!/create table public\.transacoes\s*\(/i.test(sql));
 assert(sql.includes('security invoker'));
 assert(sql.includes('primary key (usuario_id, origem_id)'));
+const categorySql = fs.readFileSync(path.join(root,'supabase/migrations/202611290002_categorias.sql'),'utf8');
+assert(categorySql.includes('lower(btrim(nome))'));
+assert(categorySql.includes('set nome = novo_nome, nomes_anteriores'));
+assert(!/delete\s+from\s+public\.categorias/i.test(categorySql));
+const recurrenceSql = fs.readFileSync(path.join(root,'supabase/migrations/202611290003_recorrencias.sql'),'utf8');
+assert(recurrenceSql.includes('on conflict (recorrencia_id, competencia) do nothing'));
+assert(recurrenceSql.includes('grana_transacao_por_recorrencia_mes'));
+assert(recurrenceSql.includes('for update'));
+const rule = { name:'Academia', cat:'Saúde', amount:32.4, due:31, start:'2028-02' };
+assert.equal(txContext.txApi.serializeRecurrence(rule, 'despesa').inicio, '2028-02-01');
+assert.equal(txContext.txApi.serializeRecurrence(rule, 'despesa').valor, '32.40');
+assert.throws(() => txContext.txApi.serializeRecurrence({...rule,start:'2028-13'}, 'despesa'));
+const history = [{ recurrenceMonthId:'month-1', fixedId:9 }];
+txContext.txApi.linkRecurringTransactions(history, {
+  byMonthId: new Map([['month-1',{ recorrencia_id:'rule-1', competencia:'2028-02-01' }]]),
+  byRuleId: new Map([['rule-1',{ id:'rule-1', tipo:'despesa', ativa:true }]])
+});
+assert.equal(history[0].fixedId,'rule-1');
+assert.equal(history[0].recurrenceCompetence,'2028-02');
 for (const name of ['index.html','index.modules.html']) {
  const html=fs.readFileSync(path.join(root,name),'utf8');
  assert.equal((html.match(/supabase-config.js/g)||[]).length,1);
@@ -59,4 +78,78 @@ for (const name of ['index.html','index.modules.html']) {
  assert(!(html.includes('src="js/main.js"')&&html.includes('src="js/app.js"')));
 }
 new vm.Script(fs.readFileSync(path.join(root,'js/app.js'),'utf8'));
-console.log('PASSOU: CPF, datas, isolamento local, mapeamento do schema real, inspeção estática do SQL, entradas HTML e sintaxe do bundle.');
+
+async function checkSessionChange() {
+  let currentUser = 'user-a';
+  let authChanged;
+  let respond;
+  let requestStarted;
+  const started = new Promise(resolve => { requestStarted = resolve; });
+  const db = {
+    auth: {
+      getSession: async () => ({data:{session:currentUser ? {user:{id:currentUser}} : null}}),
+      onAuthStateChange: callback => { authChanged = callback; }
+    },
+    rpc(name, args) {
+      assert.equal(name, 'migrar_transacoes_locais');
+      assert.equal(args.conta, 'user-a');
+      return new Promise(resolve => {
+        respond = resolve;
+        requestStarted();
+      });
+    }
+  };
+  const repository = txContext.txApi.createPersistence(db);
+  const request = repository.rpc('migrar_transacoes_locais', {conta:'outra-conta', registros:[]});
+  await started;
+  currentUser = 'user-b';
+  txContext.window.granaUserId = currentUser;
+  authChanged('SIGNED_IN', {user:{id:currentUser}});
+  respond({data:1});
+  await assert.rejects(request, {code:'GRANA_SESSION_CHANGED'});
+
+  currentUser = null;
+  authChanged('SIGNED_OUT', null);
+  await assert.rejects(repository.rpc('migrar_transacoes_locais', {registros:[]}), {code:'AUTH_REQUIRED'});
+}
+
+async function checkCategoryImport() {
+  const legacy = new Map([
+    ['grana_usuario:A:grana_categorias_personalizadas_v1', '{"despesa":["Academia"],"receita":[]}'],
+    ['grana_usuario:A:grana_categorias_padroes_excluidas_v1', '{"despesa":["Pets"],"receita":[]}']
+  ]);
+  const rows = [
+    { id:'1', tipo:'despesa', nome:'Saúde e esporte', ativa:false, nomes_anteriores:['Academia'] },
+    { id:'2', tipo:'despesa', nome:'Pets', ativa:true, nomes_anteriores:[] }
+  ];
+  const captured = [];
+  const categoryContext = vm.createContext({
+    window:{granaUserId:'A'},
+    localStorage:{getItem:key=>legacy.get(key)??null},
+    persistence:{
+      async rpc(name, {registros}) { assert.equal(name,'grana_importar_categorias'); captured.push(...registros); },
+      async select(table, columns, configure) {
+        assert.equal(table,'categorias');
+        const query = {order:()=>query,limit:()=>rows};
+        return configure(query);
+      }
+    }
+  });
+  const categorySources = ['js/core/armazenamento.js','js/core/categorias-persistencia.js']
+    .map(file=>stripModules(fs.readFileSync(path.join(root,file),'utf8'))).join('\n');
+  vm.runInContext(categorySources+'\nthis.api={findCategory,importLocalCategories};',categoryContext);
+  const result = await categoryContext.api.importLocalCategories({despesa:['Pets'],receita:[]});
+  assert.equal(captured.find(row=>row.nome==='Pets').ativa,false);
+  assert.equal(result.conflicts.length,1);
+  assert.equal(categoryContext.api.findCategory('despesa',' ACADEMIA ').id,'1');
+  assert.equal(categoryContext.api.findCategory('despesa','Academia').ativa,false);
+  categoryContext.window.granaUserId = 'B';
+  assert.equal(categoryContext.api.findCategory('despesa','Academia'),undefined);
+}
+
+Promise.all([checkSessionChange(), checkCategoryImport()]).then(() => {
+  console.log('PASSOU: regressões da Etapa 1, troca de sessão, categorias simuladas, vínculo de recorrências e competência mensal.');
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

@@ -73,6 +73,7 @@
           <small>FINANCE CONTROL</small>
         </div>
       </div>
+      <button class="sidebar-toggle" id="sidebarToggle" type="button" aria-label="Recolher menu" aria-expanded="true" title="Recolher menu">‹</button>
 
       <!-- Botões do menu -->
       <nav class="nav">
@@ -163,7 +164,8 @@
         </div>
         <div class="grid two home-followups">
           <div class="card"><div class="rowhead"><div><h3 class="sectiontitle">Contas fixas a pagar</h3><div class="sectiondesc">Próximos vencimentos do mês selecionado.</div></div><button class="btn" onclick="showPage('fixos')">Gerenciar</button></div><div id="homeFixedDue"></div></div>
-          <div class="card"><div class="rowhead"><div><h3 class="sectiontitle">Metas e aportes</h3><div class="sectiondesc">Registre o aporte planejado ou informe um valor variável. O aporte entra como despesa variável do mês.</div></div><button class="btn" onclick="showPage('metas')">Ver metas</button></div><div id="homeGoals"></div></div>
+          <div class="card"><div class="rowhead"><div><h3 class="sectiontitle">Receitas fixas a receber</h3><div class="sectiondesc">Recebimentos pendentes do mês selecionado.</div></div><button class="btn" onclick="showPage('fixos')">Gerenciar</button></div><div id="homeIncomeDue"></div></div>
+          <div class="card home-goals-card"><div class="rowhead"><div><h3 class="sectiontitle">Metas e aportes</h3><div class="sectiondesc">Registre o aporte planejado ou informe um valor variável. O aporte entra como despesa variável do mês.</div></div><button class="btn" onclick="showPage('metas')">Ver metas</button></div><div id="homeGoals"></div></div>
         </div>
       </section>
 
@@ -288,7 +290,8 @@
             <div id="fixedList"></div>
           </div>
         </div>
-        <div class="card" style="margin-top:16px">
+        <div class="grid two recurring-income-grid" style="margin-top:16px">
+        <div class="card">
           <h3 class="sectiontitle">Adicionar receita fixa</h3>
           <div class="sectiondesc">Cadastre salário, benefícios ou outras entradas recorrentes e confirme o recebimento em cada mês.</div>
           <form id="incomeFixedForm">
@@ -300,8 +303,8 @@
             </div>
             <div class="formactions"><button class="btn primary" type="submit">Adicionar receita fixa</button></div>
           </form>
-          <div class="sectiondesc" style="margin-top:18px">Receitas recorrentes do mês selecionado</div>
-          <div id="incomeFixedList"></div>
+        </div>
+        <div class="card"><h3 class="sectiontitle">Contas a receber</h3><div class="sectiondesc">Confirme as receitas fixas do mês selecionado.</div><div id="incomeFixedList"></div></div>
         </div>
         <div class="card" style="margin-top:16px">
           <h3 class="sectiontitle">Categorias personalizadas</h3>

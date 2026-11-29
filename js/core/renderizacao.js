@@ -44,7 +44,7 @@ function renderHomeFixedDue(act, m) {
   const list = act.slice().sort((a, b) => Math.min(a.due, dim(m)) - Math.min(b.due, dim(m)));
   $('homeFixedDue').innerHTML = list.map(f => {
     const paid = isPaid(f, m);
-    return `<div class="home-line ${paid ? 'paid' : ''}"><input class="check" type="checkbox" ${paid ? 'checked' : ''} onchange="markFixed(${f.id},this.checked)" aria-label="Marcar ${esc(f.name)} como paga"><div><strong>${esc(f.name)}</strong><small>Vence dia ${Math.min(f.due, dim(m))} · <span class="home-fixed-category">${esc(f.cat)}</span></small></div><span>${money(f.amount)}</span><span class="home-fixed-badge ${paid ? 'paid' : ''}">${paid ? 'PAGO' : 'PENDENTE'}</span></div>`;
+    return `<div class="home-line ${paid ? 'paid' : ''}"><input class="check" type="checkbox" ${paid ? 'checked' : ''} onchange="markFixed(${esc(JSON.stringify(f.id))},this.checked)" aria-label="Marcar ${esc(f.name)} como paga"><div><strong>${esc(f.name)}</strong><small>Vence dia ${Math.min(f.due, dim(m))} · <span class="home-fixed-category">${esc(f.cat)}</span></small></div><span>${money(f.amount)}</span><span class="home-fixed-badge ${paid ? 'paid' : ''}">${paid ? 'PAGO' : 'PENDENTE'}</span></div>`;
   }).join('') || '<div class="empty">Nenhuma conta fixa cadastrada para este mês.</div>';
 }
 
@@ -124,7 +124,7 @@ function renderTransactions(tx) {
       <td class="${t.type === 'receita' ? 'pos' : 'neg'}">${t.type === 'receita' ? '+' : '−'} ${money(t.amount)}</td>
       <td class="rowactions">
         ${t.fixedId || t.goalId || t.incomeFixedId || (t.databaseOrigin && t.databaseOrigin !== 'manual') ? '' : `<button onclick="openEditTx(${esc(JSON.stringify(t.id))})" title="Editar" aria-label="Editar lançamento">✎</button>`}
-        ${t.databaseOrigin && t.databaseOrigin !== 'manual' ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
+        ${t.databaseOrigin && t.databaseOrigin !== 'manual' && !t.recurrenceId ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
       </td>
     </tr>`).join('') || '<tr><td colspan="4" class="empty">Nenhum lançamento encontrado com estes filtros.</td></tr>';
 }
@@ -134,14 +134,14 @@ function renderFixed(act, m) {
     const p = isPaid(f, m);
     return `
     <div class="fixeditem ${p ? 'paid' : ''}">
-      <input class="check" type="checkbox" ${p ? 'checked' : ''} onchange="markFixed(${f.id},this.checked)" aria-label="Marcar ${esc(f.name)} como paga">
+      <input class="check" type="checkbox" ${p ? 'checked' : ''} onchange="markFixed(${esc(JSON.stringify(f.id))},this.checked)" aria-label="Marcar ${esc(f.name)} como paga">
       <div class="meta">
         <strong>${esc(f.name)}</strong>
         <small>${esc(f.cat)} · vence dia ${Math.min(f.due, dim(m))} · ${money(f.amount)}</small>
       </div>
       <span class="pill ${p ? 'ok' : 'bad'}">${p ? 'PAGO' : 'PENDENTE'}</span>
-      <button class="btn" onclick="openEditFixed(${f.id})" title="Editar valor">Editar</button>
-      <button class="btn" onclick="removeFixed(${f.id})" title="Excluir">×</button>
+      <button class="btn" onclick="openEditFixed(${esc(JSON.stringify(f.id))})" title="Editar valor">Editar</button>
+      <button class="btn" onclick="removeFixed(${esc(JSON.stringify(f.id))})" title="Excluir">×</button>
     </div>`;
   }).join('') || '<div class="empty">Cadastre suas contas recorrentes para acompanhar os vencimentos.</div>';
 }

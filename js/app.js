@@ -68,7 +68,7 @@ function createPersistence(db = window.granaDB) {
       return run(({ userId }) => db.from(table).delete().eq('usuario_id', userId).eq('id', id).select('id').maybeSingle(), 'Não foi possível excluir os dados.');
     },
     rpc(name, args) {
-      return run(({ userId }) => db.rpc(name, { ...args, conta: userId }), 'Não foi possível confirmar a gravação dos lançamentos.');
+      return run(({ userId }) => db.rpc(name, { ...args, conta: userId }), 'Não foi possível confirmar a operação no Supabase.');
     }
   };
 }
@@ -78,33 +78,107 @@ const persistence = createPersistence();
 
 // Fonte: js/core/categorias-persistencia.js
 
+const CATEGORY_COLUMNS = 'id,nome,tipo,padrao,ativa,nomes_anteriores';
+const CATEGORY_TYPES = ['despesa', 'receita'];
+const CUSTOM_KEY = 'grana_categorias_personalizadas_v1';
+const REMOVED_KEY = 'grana_categorias_padroes_excluidas_v1';
+
 let categoryCache = [];
-const keyOf = (tipo, nome) => `${tipo}\u0000${nome}`;
+let categoryOwner = null;
+const normalizedCategoryName = name => String(name ?? '').trim().toLocaleLowerCase('pt-BR');
+
+function currentCategories() {
+  return categoryOwner === window.granaUserId ? categoryCache : [];
+}
+
+function findCategory(type, name) {
+  const normalized = normalizedCategoryName(name);
+  const rows = currentCategories().filter(row => row.tipo === type);
+  return rows.find(row => normalizedCategoryName(row.nome) === normalized) ||
+    rows.find(row => row.nomes_anteriores?.some(alias => normalizedCategoryName(alias) === normalized));
+}
 
 async function loadCategories() {
-  categoryCache = await persistence.select('categorias', 'id,nome,tipo,ativa', query => query.order('nome')) || [];
-  return categoryCache;
+  const owner = window.granaUserId;
+  const rows = [];
+  let after;
+  do {
+    const page = await persistence.select('categorias', CATEGORY_COLUMNS, query => {
+      const ordered = query.order('id').limit(100);
+      return after ? ordered.gt('id', after) : ordered;
+    });
+    rows.push(...page);
+    after = page.length === 100 ? page.at(-1).id : null;
+  } while (after);
+  if (owner !== window.granaUserId) throw Error('Sua sessão mudou. Entre novamente.');
+  categoryCache = rows;
+  categoryOwner = owner;
+  return rows;
+}
+
+function readLegacyCategories(key) {
+  const raw = userStorage.getItem(key);
+  const parsed = raw === null ? { despesa: [], receita: [] } : JSON.parse(raw);
+  if (!parsed || !CATEGORY_TYPES.every(type =>
+    Array.isArray(parsed[type]) && parsed[type].every(name => typeof name === 'string' && name.trim())
+  )) throw Error('As categorias locais precisam de revisão antes da importação.');
+  return parsed;
+}
+
+async function importLocalCategories(defaults) {
+  const custom = readLegacyCategories(CUSTOM_KEY);
+  const removed = readLegacyCategories(REMOVED_KEY);
+  const records = [];
+  for (const tipo of CATEGORY_TYPES) {
+    for (const nome of defaults[tipo]) {
+      const ativa = !removed[tipo].some(name => normalizedCategoryName(name) === normalizedCategoryName(nome));
+      records.push({ tipo, nome, padrao: true, ativa });
+    }
+    for (const nome of custom[tipo]) records.push({ tipo, nome, padrao: false, ativa: true });
+  }
+  await persistence.rpc('grana_importar_categorias', { registros: records });
+  await loadCategories();
+  if (records.some(({tipo, nome}) => !findCategory(tipo, nome))) {
+    throw Error('A importação das categorias ainda não foi confirmada.');
+  }
+  const conflicts = records.filter(({tipo, nome, ativa}) => !ativa && findCategory(tipo, nome).ativa);
+  return { conflicts };
 }
 
 async function ensureCategory(tipo, nome) {
-  if (!['receita', 'despesa'].includes(tipo) || !String(nome || '').trim()) throw Error('Categoria inválida.');
-  const normalizedName = String(nome).trim();
-  let found = categoryCache.find(item => keyOf(item.tipo, item.nome) === keyOf(tipo, normalizedName));
-  if (found) return found;
-  try {
-    found = await persistence.insert('categorias', { nome: normalizedName, tipo, padrao: false, ativa: true }, 'id,nome,tipo,ativa');
-    categoryCache.push(found);
-    return found;
-  } catch (error) {
-    if (error.code !== '23505') throw error;
-    await loadCategories();
-    found = categoryCache.find(item => keyOf(item.tipo, item.nome) === keyOf(tipo, normalizedName));
-    if (!found) throw error;
-    return found;
-  }
+  if (!CATEGORY_TYPES.includes(tipo) || !normalizedCategoryName(nome)) throw Error('Categoria inválida.');
+  const existing = findCategory(tipo, nome);
+  if (existing) return existing;
+  await persistence.rpc('grana_importar_categorias', { registros: [{ tipo, nome, ativa: true }] });
+  await loadCategories();
+  const row = findCategory(tipo, nome);
+  if (!row) throw Error('Não foi possível confirmar a categoria.');
+  return row;
 }
 
-const categoryNameById = id => categoryCache.find(item => item.id === id)?.nome;
+async function createCustomCategory(tipo, nome) {
+  if (!CATEGORY_TYPES.includes(tipo) || !normalizedCategoryName(nome)) throw Error('Categoria inválida.');
+  if (findCategory(tipo, nome)) throw Error('Esse nome já é usado no histórico de categorias.');
+  await persistence.rpc('grana_importar_categorias', { registros: [{ tipo, nome, ativa: true }] });
+  await loadCategories();
+  const category = findCategory(tipo, nome);
+  if (!category?.ativa || normalizedCategoryName(category.nome) !== normalizedCategoryName(nome)) {
+    throw Error('Esse nome já é usado no histórico de categorias.');
+  }
+  return category;
+}
+
+async function editCategory(category, name) {
+  await persistence.rpc('grana_renomear_categoria', { categoria: category.id, novo_nome: name });
+  await loadCategories();
+}
+
+async function hideCategory(category) {
+  const updated = await persistence.update('categorias', category.id, { ativa: false }, CATEGORY_COLUMNS);
+  categoryCache = currentCategories().map(row => row.id === updated.id ? updated : row);
+}
+
+const categoryNameById = id => currentCategories().find(item => item.id === id)?.nome;
 
 
 // Fonte: js/core/transacoes.js
@@ -212,6 +286,178 @@ async function deleteTransaction(tx) {
 const getRemoteSnapshot = () => clone(remoteSnapshot);
 
 
+// Fonte: js/core/recorrencias.js
+
+const RECURRENCE_COLUMNS = 'id,legado_id,tipo,nome,valor,categoria_id,dia_previsto,inicio,fim,ativa';
+const MONTH_COLUMNS = 'id,recorrencia_id,competencia,confirmado';
+const LEGACY_INCOME = 'grana_receitas_fixas_v1';
+const validMonthKey = month => typeof month === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(month) && !month.startsWith('0000');
+
+function serializeRecurrence(entry, type) {
+  const amount = Number(entry?.amount);
+  if (!['receita', 'despesa'].includes(type) || typeof entry?.name !== 'string' || !entry.name.trim() ||
+      typeof entry.cat !== 'string' || !entry.cat.trim() || !Number.isFinite(amount) || amount <= 0 ||
+      amount > 999999999999.99 || !Number.isInteger(entry.due) || entry.due < 1 || entry.due > 31 ||
+      !validMonthKey(entry.start)) {
+    throw Error('Confira o nome, o valor, a categoria e o início da recorrência.');
+  }
+  return {
+    tipo: type,
+    nome: entry.name.trim(),
+    valor: amount.toFixed(2),
+    dia_previsto: entry.due,
+    inicio: entry.start + '-01'
+  };
+}
+
+function deserializeRecurrence(row, months = []) {
+  const marks = Object.fromEntries(months.filter(month => month.confirmado)
+    .map(month => [month.competencia.slice(0, 7), true]));
+  return {
+    id: row.id, remoteRecurrenceId: row.id, legacyId: row.legado_id,
+    name: row.nome, cat: categoryNameById(row.categoria_id) || 'Outros', categoryId: row.categoria_id, amount: Number(row.valor),
+    due: row.dia_previsto, start: row.inicio.slice(0, 7), end: row.fim?.slice(0, 7),
+    active: row.ativa, [row.tipo === 'receita' ? 'received' : 'paid']: marks
+  };
+}
+
+async function readRecurrenceRows(table, columns) {
+  const rows = [];
+  let after;
+  do {
+    const page = await persistence.select(table, columns, query => {
+      const sorted = query.order('id').limit(100);
+      return after ? sorted.gt('id', after) : sorted;
+    });
+    rows.push(...page);
+    after = page.length === 100 ? page.at(-1).id : undefined;
+  } while (after);
+  return rows;
+}
+
+async function importLocalRecurrences(fixed, fallbackMonth) {
+  const income = JSON.parse(userStorage.getItem(LEGACY_INCOME) ?? '[]');
+  if (!Array.isArray(income)) throw Error('O backup de receitas fixas precisa de revisão.');
+  const backupKey = 'grana_recorrencias_backup_v1';
+  const rawBackup = userStorage.getItem(backupKey);
+  const preserved = rawBackup ? JSON.parse(rawBackup) : { fixed: [], income: [] };
+  const currentFixedIds = new Set(fixed.filter(item => !item.remoteRecurrenceId).map(item => String(item.id)));
+  const local = [
+    ...[...fixed, ...preserved.fixed.filter(item => !currentFixedIds.has(String(item.id)))]
+      .filter(item => !item.remoteRecurrenceId && item.cardPurchaseId === undefined).map(item => [item, 'despesa']),
+    ...income.filter(item => !item.remoteRecurrenceId).map(item => [item, 'receita'])
+  ];
+  if (!local.length) return { imported: false, conflicts: 0 };
+  if (!rawBackup) userStorage.setItem(backupKey, JSON.stringify({ fixed, income }));
+  const identities = new Set();
+  const records = local.map(([item, type]) => {
+    const id = String(item.id ?? '');
+    const key = type + ':' + id;
+    if (!/^[\w-]+$/.test(id) || identities.has(key)) {
+      throw Error('Há identificadores inválidos ou repetidos no backup local de recorrências.');
+    }
+    identities.add(key);
+    const marks = item[type === 'receita' ? 'received' : 'paid'] || {};
+    if (typeof marks !== 'object' || Array.isArray(marks) ||
+        Object.entries(marks).some(([month, checked]) => !validMonthKey(month) || typeof checked !== 'boolean')) {
+      throw Error('O backup contém competências inválidas. Revise as confirmações locais.');
+    }
+    const start = item.start || (type === 'despesa' ? '0001-01' : fallbackMonth);
+    return {
+      ...serializeRecurrence({ ...item, start }, type), legado_id: id, categoryName: item.cat,
+      meses_marcados: Object.keys(marks).filter(month => marks[month]).map(month => month + '-01')
+    };
+  });
+  for (const record of records) {
+    const { id } = await ensureCategory(record.tipo, record.categoryName);
+    record.categoria_id = id;
+    delete record.categoryName;
+  }
+  const conflicts = await persistence.rpc('grana_importar_recorrencias', { registros: records });
+  const persisted = await readRecurrenceRows('recorrencias', 'id,tipo,legado_id');
+  const keys = new Set(persisted.map(row => row.tipo + ':' + row.legado_id));
+  if (records.some(row => !keys.has(row.tipo + ':' + row.legado_id))) {
+    throw Error('A importação das recorrências ainda não foi confirmada.');
+  }
+  return { imported: true, conflicts };
+}
+
+async function loadRecurrences() {
+  const [rules, months] = await Promise.all([
+    readRecurrenceRows('recorrencias', RECURRENCE_COLUMNS),
+    readRecurrenceRows('recorrencia_meses', MONTH_COLUMNS)
+  ]);
+  const byRule = new Map();
+  const byMonthId = new Map();
+  for (const month of months) {
+    if (!byRule.has(month.recorrencia_id)) byRule.set(month.recorrencia_id, []);
+    byRule.get(month.recorrencia_id).push(month);
+    byMonthId.set(month.id, month);
+  }
+  return {
+    fixed: rules.filter(row => row.ativa && row.tipo === 'despesa').map(row => deserializeRecurrence(row, byRule.get(row.id))),
+    income: rules.filter(row => row.ativa && row.tipo === 'receita').map(row => deserializeRecurrence(row, byRule.get(row.id))),
+    byMonthId,
+    byRuleId: new Map(rules.map(row => [row.id, row]))
+  };
+}
+
+function linkRecurringTransactions(transactions, {byMonthId, byRuleId}) {
+  for (const tx of transactions) {
+    if (!tx.recurrenceMonthId) continue;
+    const month = byMonthId.get(tx.recurrenceMonthId);
+    const rule = month && byRuleId.get(month.recorrencia_id);
+    if (!rule) throw Error('Um lançamento recorrente está sem a competência correspondente.');
+    tx.recurrenceId = rule.id;
+    tx.recurrenceCompetence = month.competencia.slice(0, 7);
+    delete tx.fixedId;
+    delete tx.incomeFixedId;
+    if (rule.ativa) tx[rule.tipo === 'receita' ? 'incomeFixedId' : 'fixedId'] = rule.id;
+  }
+}
+
+async function createRecurrence(entry, type) {
+  const row = serializeRecurrence(entry, type);
+  const category = await ensureCategory(type, entry.cat);
+  const saved = await persistence.insert('recorrencias', { ...row, id: entry.id, categoria_id: category.id }, RECURRENCE_COLUMNS)
+    .catch(async error => {
+      if (error.code !== '23505') throw error;
+      const [existing] = await persistence.select('recorrencias', RECURRENCE_COLUMNS, query => query.eq('id', entry.id));
+      if (!existing?.ativa) throw error;
+      return existing;
+    });
+  return deserializeRecurrence(saved);
+}
+
+async function editRecurrenceAmount(entry, amount) {
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 999999999999.99) throw Error('Informe um valor mensal válido.');
+  const row = await persistence.update('recorrencias', entry.remoteRecurrenceId, { valor: amount.toFixed(2) }, RECURRENCE_COLUMNS);
+  return Number(row.valor);
+}
+
+async function archiveRecurrence(entry) {
+  await persistence.update('recorrencias', entry.remoteRecurrenceId, { ativa: false }, 'id');
+}
+
+async function persistRecurrenceConfirmation(ruleId, month, checked) {
+  if (!validMonthKey(month)) throw Error('Selecione uma competência válida.');
+  const { ocorrencia, transacao } = await persistence.rpc('grana_confirmar_recorrencia', {
+    regra_id: ruleId, mes: month + '-01', confirmar: checked
+  });
+  if (!ocorrencia || ocorrencia.confirmado !== checked || Boolean(transacao) !== checked) {
+    throw Error('Não foi possível verificar a confirmação da recorrência.');
+  }
+  const tx = transacao ? fromRow(transacao) : null;
+  if (tx) {
+    tx.recurrenceId = ruleId;
+    tx.recurrenceCompetence = month;
+    tx[tx.type === 'receita' ? 'incomeFixedId' : 'fixedId'] = ruleId;
+  }
+  return { occurrenceId: ocorrencia.id, tx };
+}
+
+
+
 // Fonte: js/core/calculos.js
 
 
@@ -229,7 +475,8 @@ const uid = () => Date.now() * 1000 + Math.floor(Math.random() * 1000);
 
 const sumC = (arr, f = () => true) => arr.filter(f).reduce((s, x) => s + cents(x.amount), 0);
 
-const fixedActive = (f, m) => f.cardPurchaseId !== undefined ? f.start === m : (f.start || '0000-00') <= m;
+const fixedActive = (f, m) => f.cardPurchaseId !== undefined ? f.start === m :
+  (f.start || '0000-00') <= m && (!f.end || m <= f.end);
 
 const isPaid = (f, m) => !!(f.paid && f.paid[m]);
 
@@ -365,10 +612,11 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({
 
 const fmtDate = s => s.split('-').reverse().join('/');
 
-const categories = {
+const defaultCategories = {
   despesa: ['Moradia', 'Alimentação', 'Transporte', 'Saúde', 'Educação', 'Lazer', 'Compras', 'Assinaturas', 'Contas', 'Pets', 'Impostos', 'Investimento', 'Outros'],
   receita: ['Salário', 'Freelance', 'Investimentos', 'Vendas', 'Reembolso', 'Outros']
 };
+const categories = { despesa: [...defaultCategories.despesa], receita: [...defaultCategories.receita] };
 
 const orderedCategories = list => [
   ...list.filter(name => name.toLocaleLowerCase('pt-BR') !== 'outros'),
@@ -499,6 +747,20 @@ function initBackup() {
 
 // Fonte: js/core/acoes.js
 
+const pendingConfirmations = new Set();
+async function applyRecurringConfirmation(ruleId, month, checked) {
+  const key = ruleId + ':' + month;
+  if (pendingConfirmations.has(key)) throw Error('Aguarde a confirmação anterior para este mês.');
+  pendingConfirmations.add(key);
+  try {
+    const { occurrenceId, tx } = await persistRecurrenceConfirmation(ruleId, month, checked);
+    appState.data.transactions = appState.data.transactions.filter(item => item.recurrenceMonthId !== occurrenceId);
+    if (tx) appState.data.transactions.push(tx);
+  } finally {
+    pendingConfirmations.delete(key);
+  }
+}
+
 const titles = {
   inicio: 'Visão geral',
   lancamentos: 'Lançamentos',
@@ -521,9 +783,12 @@ function showPage(p) {
 
 function fillCats() {
   const type = $('txType').value;
-  // Mantém a ordem original das categorias padrão; novas categorias são acrescentadas ao final.
-  $('txCat').innerHTML = orderedCategories(categories[type]).map(c => `<option>${esc(c)}</option>`).join('');
-  $('fixedCat').innerHTML = orderedCategories(categories.despesa).map(c => `<option>${esc(c)}</option>`).join('');
+  for (const [id, list] of [['txCat', categories[type]], ['fixedCat', categories.despesa]]) {
+    const select = $(id);
+    const previous = select.value;
+    select.innerHTML = orderedCategories(list).map(c => `<option>${esc(c)}</option>`).join('');
+    if (list.includes(previous)) select.value = previous;
+  }
 }
 
 function fillFilterCats() {
@@ -576,7 +841,10 @@ async function removeTx(id) {
   if (!okTx) return;
   const t = appState.data.transactions.find(x => x.id === id);
   if (!t) return;
-  try { await deleteTransaction(t); }
+  try {
+    if (t.recurrenceId) await applyRecurringConfirmation(t.recurrenceId, t.recurrenceCompetence, false);
+    else await deleteTransaction(t);
+  }
   catch (error) {
     await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'O lançamento foi mantido. Confira a conexão e tente novamente.', single: true });
     return;
@@ -603,6 +871,19 @@ async function markFixed(id, checked) {
   const f = appState.data.fixed.find(x => x.id === id);
   if (!f) return;
   f.paid = f.paid || {};
+  if (f.remoteRecurrenceId) {
+    try {
+      await applyRecurringConfirmation(f.remoteRecurrenceId, key, checked);
+      if (checked) f.paid[key] = true;
+      else delete f.paid[key];
+      save();
+    } catch (error) {
+      render();
+      await askConfirm({ title: 'Não foi possível confirmar a despesa', message: error.code === '23505' ?
+        'Há lançamentos legados em conflito para este mês. Revise os lançamentos antes de confirmar.' : error.message, single: true });
+    }
+    return;
+  }
   const existing = appState.data.transactions.find(t => t.fixedId === id && t.date.slice(0, 7) === key);
   if (existing && !checked) {
     try { await deleteTransaction(existing); }
@@ -639,6 +920,14 @@ async function removeFixed(id) {
     danger: true
   });
   if (!okFx) return;
+  if (f0?.remoteRecurrenceId) {
+    try { await archiveRecurrence(f0); }
+    catch (error) { await askConfirm({title:'Não foi possível excluir a despesa fixa',message:error.message,single:true}); return; }
+    for (const tx of appState.data.transactions) if (tx.recurrenceId === id) delete tx.fixedId;
+    appState.data.fixed = appState.data.fixed.filter(item => item.id !== id);
+    save();
+    return;
+  }
   const linked = appState.data.transactions.filter(t => t.fixedId === id);
   try {
     for (const transaction of linked) {
@@ -815,22 +1104,32 @@ $('editTxForm').onsubmit = async e => {
     await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'As alterações continuam no formulário para uma nova tentativa.', single: true });
   } finally { if (button) button.disabled = false; }
 };
-$('fixedForm').onsubmit = e => {
+let pendingFixed;
+$('fixedForm').onsubmit = async e => {
   e.preventDefault();
-  appState.data.fixed.push({
-    id: uid(),
+  const button = e.submitter || $('fixedForm').querySelector('.formactions button');
+  if (button.disabled) return;
+  const draft = {
     name: $('fixedName').value.trim(),
     amount: cents($('fixedAmount').value) / 100,
     cat: $('fixedCat').value,
     due: Math.min(31, Math.max(1, +$('fixedDue').value || 1)),
-    start: selectedMonth(),
-    // passa a valer a partir do mês selecionado
-    paid: {}
-  });
-  e.target.reset();
-  $('fixedDue').value = 10;
-  fillCats();
-  save();
+    start: selectedMonth()
+  };
+  const signature = JSON.stringify(draft);
+  if (pendingFixed?.signature !== signature) pendingFixed = { signature, id: crypto.randomUUID() };
+  button.disabled = true;
+  try {
+    const fixed = await createRecurrence({ ...draft, id: pendingFixed.id }, 'despesa');
+    appState.data.fixed = [...appState.data.fixed.filter(item => item.id !== fixed.id), fixed];
+    pendingFixed = null;
+    e.target.reset();
+    $('fixedDue').value = 10;
+    fillCats();
+    save();
+  } catch (error) {
+    await askConfirm({title:'Não foi possível salvar a despesa fixa',message:error.message,single:true});
+  } finally { button.disabled = false; }
 };
 ['goalTarget', 'goalSaved', 'goalTime', 'goalUnit'].forEach(id => $(id).addEventListener('input', previewGoal));
 $('goalForm').onsubmit = e => {
@@ -849,12 +1148,17 @@ $('goalForm').onsubmit = e => {
   previewGoal();
   save();
 };
-$('fixedEditForm').onsubmit = e => {
+$('fixedEditForm').onsubmit = async e => {
   e.preventDefault();
   const fixed = appState.data.fixed.find(item => String(item.id) === $('fixedEditId').value);
   const amount = Number($('fixedEditAmount').value);
   if (!fixed || !(amount > 0)) return;
-  fixed.amount = amount;
+  const button = e.submitter || $('fixedEditForm').querySelector('button[type=submit]');
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  try { fixed.amount = fixed.remoteRecurrenceId ? await editRecurrenceAmount(fixed, amount) : amount; }
+  catch (error) { await askConfirm({title:'Não foi possível editar a despesa fixa',message:error.message,single:true}); return; }
+  finally { if (button) button.disabled = false; }
   closeModal('fixedEditModal');
   save();
 };
@@ -1697,7 +2001,7 @@ function renderHomeFixedDue(act, m) {
   const list = act.slice().sort((a, b) => Math.min(a.due, dim(m)) - Math.min(b.due, dim(m)));
   $('homeFixedDue').innerHTML = list.map(f => {
     const paid = isPaid(f, m);
-    return `<div class="home-line ${paid ? 'paid' : ''}"><input class="check" type="checkbox" ${paid ? 'checked' : ''} onchange="markFixed(${f.id},this.checked)" aria-label="Marcar ${esc(f.name)} como paga"><div><strong>${esc(f.name)}</strong><small>Vence dia ${Math.min(f.due, dim(m))} · <span class="home-fixed-category">${esc(f.cat)}</span></small></div><span>${money(f.amount)}</span><span class="home-fixed-badge ${paid ? 'paid' : ''}">${paid ? 'PAGO' : 'PENDENTE'}</span></div>`;
+    return `<div class="home-line ${paid ? 'paid' : ''}"><input class="check" type="checkbox" ${paid ? 'checked' : ''} onchange="markFixed(${esc(JSON.stringify(f.id))},this.checked)" aria-label="Marcar ${esc(f.name)} como paga"><div><strong>${esc(f.name)}</strong><small>Vence dia ${Math.min(f.due, dim(m))} · <span class="home-fixed-category">${esc(f.cat)}</span></small></div><span>${money(f.amount)}</span><span class="home-fixed-badge ${paid ? 'paid' : ''}">${paid ? 'PAGO' : 'PENDENTE'}</span></div>`;
   }).join('') || '<div class="empty">Nenhuma conta fixa cadastrada para este mês.</div>';
 }
 
@@ -1777,7 +2081,7 @@ function renderTransactions(tx) {
       <td class="${t.type === 'receita' ? 'pos' : 'neg'}">${t.type === 'receita' ? '+' : '−'} ${money(t.amount)}</td>
       <td class="rowactions">
         ${t.fixedId || t.goalId || t.incomeFixedId || (t.databaseOrigin && t.databaseOrigin !== 'manual') ? '' : `<button onclick="openEditTx(${esc(JSON.stringify(t.id))})" title="Editar" aria-label="Editar lançamento">✎</button>`}
-        ${t.databaseOrigin && t.databaseOrigin !== 'manual' ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
+        ${t.databaseOrigin && t.databaseOrigin !== 'manual' && !t.recurrenceId ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
       </td>
     </tr>`).join('') || '<tr><td colspan="4" class="empty">Nenhum lançamento encontrado com estes filtros.</td></tr>';
 }
@@ -1787,14 +2091,14 @@ function renderFixed(act, m) {
     const p = isPaid(f, m);
     return `
     <div class="fixeditem ${p ? 'paid' : ''}">
-      <input class="check" type="checkbox" ${p ? 'checked' : ''} onchange="markFixed(${f.id},this.checked)" aria-label="Marcar ${esc(f.name)} como paga">
+      <input class="check" type="checkbox" ${p ? 'checked' : ''} onchange="markFixed(${esc(JSON.stringify(f.id))},this.checked)" aria-label="Marcar ${esc(f.name)} como paga">
       <div class="meta">
         <strong>${esc(f.name)}</strong>
         <small>${esc(f.cat)} · vence dia ${Math.min(f.due, dim(m))} · ${money(f.amount)}</small>
       </div>
       <span class="pill ${p ? 'ok' : 'bad'}">${p ? 'PAGO' : 'PENDENTE'}</span>
-      <button class="btn" onclick="openEditFixed(${f.id})" title="Editar valor">Editar</button>
-      <button class="btn" onclick="removeFixed(${f.id})" title="Excluir">×</button>
+      <button class="btn" onclick="openEditFixed(${esc(JSON.stringify(f.id))})" title="Editar valor">Editar</button>
+      <button class="btn" onclick="removeFixed(${esc(JSON.stringify(f.id))})" title="Excluir">×</button>
     </div>`;
   }).join('') || '<div class="empty">Cadastre suas contas recorrentes para acompanhar os vencimentos.</div>';
 }
@@ -2580,10 +2884,17 @@ function initCartoesOrcamentos() {
     const all = state.purchases.map(p => { const usedCard = state.cards.find(c => c.id === p.cardId); const usedColor = p.cardColor || cardColor(usedCard || {}, state.cards.indexOf(usedCard)); return `<div class="gp-item"><div class="gp-meta"><strong class="gp-purchase-desc">${escp(p.desc)}</strong><small class="gp-purchase-card-label" style="--purchase-color:${usedColor}"><i class="gp-purchase-card-dot" aria-hidden="true"></i>${escp(usedCard?.name || 'Cartão removido')} · ${p.parts} parcela(s) · ${escp(p.category)}</small></div><strong>${brl(p.amount)}</strong><button class="btn" data-gp-action="delete-purchase" data-id="${p.id}">Excluir</button></div>`; }).join('');
     if (all) $p('gpInvoices').innerHTML += '<h4 class="sectiontitle" style="margin-top:18px">Todas as compras</h4>' + all;
   }
+  function spentForBudget(transactions, budget, month) {
+    const categoryId = findCategory('despesa', budget.category)?.id;
+    return transactions.filter(tx =>
+      tx.type === 'despesa' && tx.date?.slice(0, 7) === month &&
+      (tx.categoryId && categoryId ? tx.categoryId === categoryId : tx.cat === budget.category)
+    ).reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
+  }
   function budgetAlertItems(month) {
     const tx = typeof appState.data !== 'undefined' && Array.isArray(appState.data.transactions) ? appState.data.transactions : [];
     return state.budgets.filter(b => b.month === month).flatMap(b => {
-      const spent = tx.filter(t => t.type === 'despesa' && t.cat === b.category && t.date?.slice(0, 7) === month).reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      const spent = spentForBudget(tx, b, month);
       const pct = b.limit ? spent / b.limit * 100 : 0;
       if (pct >= 100) return [`<div class="alert">⚠ Orçamento de <b>${escp(b.category)}</b> atingido: ${brl(spent)} de ${brl(b.limit)}.</div>`];
       if (pct >= 80) return [`<div class="alert warn">⚠ Orçamento de <b>${escp(b.category)}</b> em ${pct.toFixed(0)}%: ${brl(spent)} de ${brl(b.limit)}.</div>`];
@@ -2597,7 +2908,7 @@ function initCartoesOrcamentos() {
     const tx = typeof appState.data !== 'undefined' && Array.isArray(appState.data.transactions) ? appState.data.transactions : [];
     const list = state.budgets.filter(b => b.month === month);
     const cards = list.map(b => {
-      const spent = tx.filter(t => t.type === 'despesa' && t.cat === b.category && t.date?.slice(0, 7) === month).reduce((s, t) => s + Number(t.amount || 0), 0);
+      const spent = spentForBudget(tx, b, month);
       const pct = b.limit ? spent / b.limit * 100 : 0;
       const status = pct >= 100 ? 'Limite atingido' : pct >= 80 ? 'Atenção: perto do limite' : pct >= 50 ? 'Metade do orçamento utilizado' : 'Dentro do planejado';
       const color = pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--gold)' : 'linear-gradient(90deg,#9a6bff,#2ee6a0)';
@@ -2872,54 +3183,34 @@ function initCalendarioPrivacidadeExcel() {
 // Fonte: js/features/receitas-categorias.js
 
 /* GRANA — receitas fixas e categorias personalizadas (módulo complementar) */
-function initReceitasCategorias() {
+function initReceitasCategorias({ conflicts = [], income = [], recurrenceConflicts = 0 } = {}) {
   const $ = id => document.getElementById(id);
   const moneyLocal = v => new Intl.NumberFormat('pt-BR', {
     style: 'currency',
     currency: 'BRL'
   }).format(Number(v) || 0);
   const monthKey = () => typeof selectedMonth === 'function' ? selectedMonth() : new Date().toISOString().slice(0, 7);
-  const dueDay = (m, d) => {
-    const [y, mo] = m.split('-').map(Number);
-    const day = Math.min(Number(d) || 1, new Date(y, mo, 0).getDate());
-    return `${m}-${String(day).padStart(2, '0')}`;
-  };
-  let incomeFixed = [];
-  try {
-    incomeFixed = JSON.parse(userStorage.getItem('grana_receitas_fixas_v1') || '[]');
-    if (!Array.isArray(incomeFixed)) incomeFixed = [];
-  } catch (_) {
-    incomeFixed = [];
-  }
-  let custom = {
-    despesa: [],
-    receita: []
-  };
-  try {
-    custom = Object.assign(custom, JSON.parse(userStorage.getItem('grana_categorias_personalizadas_v1') || '{}'));
-  } catch (_) {}
-  let removedDefaults = {
-    despesa: [],
-    receita: []
-  };
-  try {
-    removedDefaults = Object.assign(removedDefaults, JSON.parse(userStorage.getItem('grana_categorias_padroes_excluidas_v1') || '{}'));
-  } catch (_) {}
-  ['despesa', 'receita'].forEach(type => {
-    const removed = Array.isArray(removedDefaults[type]) ? removedDefaults[type] : [];
-    categories[type] = categories[type].filter(name => !removed.includes(name));
-    if (Array.isArray(custom[type])) custom[type].forEach(name => {
-      if (!categories[type].includes(name)) categories[type].push(name);
-    });
-  });
-  function saveIncome() {
-    userStorage.setItem('grana_receitas_fixas_v1', JSON.stringify(incomeFixed));
-  }
+  let incomeFixed = income;
   function refreshCategorySelects() {
-    if (typeof fillCats === 'function') fillCats();
-    if (typeof fillFilterCats === 'function') fillFilterCats();
+    for (const type of ['despesa', 'receita']) {
+      const active = currentCategories().filter(row => row.tipo === type && row.ativa);
+      const defaults = defaultCategories[type].map(name => findCategory(type, name)).filter(row => row?.ativa);
+      categories[type] = [...new Set([...defaults, ...active].map(row => row.nome))];
+    }
+    for (const tx of appState.data.transactions) {
+      tx.cat = categoryNameById(tx.categoryId) || tx.cat;
+    }
+    for (const rule of [...appState.data.fixed, ...incomeFixed]) {
+      rule.cat = categoryNameById(rule.categoryId) || rule.cat;
+    }
+    fillCats();
+    fillFilterCats();
     const select = $('incomeFixedCat');
-    if (select) select.innerHTML = orderedCategories(categories.receita).map(c => `<option>${escapeHtml(c)}</option>`).join('');
+    if (select) {
+      const previous = select.value;
+      select.innerHTML = orderedCategories(categories.receita).map(c => `<option>${escapeHtml(c)}</option>`).join('');
+      if (categories.receita.includes(previous)) select.value = previous;
+    }
     document.dispatchEvent(new Event('grana-categories-changed'));
   }
   function escapeHtml(v) {
@@ -2935,45 +3226,48 @@ function initReceitasCategorias() {
     const host = $('incomeFixedList');
     if (!host) return;
     const m = monthKey();
-    host.innerHTML = incomeFixed.map(item => {
+    host.innerHTML = incomeFixed.filter(item => fixedActive(item, m)).map(item => {
       const received = !!(item.received && item.received[m]);
-      return `<div class="fixeditem ${received ? 'paid' : ''}"><input class="check" type="checkbox" ${received ? 'checked' : ''} onchange="window.granaToggleIncomeFixed('${item.id}',this.checked)" aria-label="Marcar ${escapeHtml(item.name)} como recebida"><div class="meta"><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.cat)} · previsto dia ${Math.min(item.due, new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0).getDate())} · ${moneyLocal(item.amount)}</small></div><span class="pill ${received ? 'ok' : 'bad'}">${received ? 'RECEBIDO' : 'PENDENTE'}</span><button class="btn" type="button" onclick="window.granaRemoveIncomeFixed('${item.id}')" title="Excluir receita fixa">×</button></div>`;
+      const id = escapeHtml(JSON.stringify(item.id));
+      return `<div class="fixeditem ${received ? 'paid' : ''}"><input class="check" type="checkbox" ${received ? 'checked' : ''} onchange="window.granaToggleIncomeFixed(${id},this.checked)" aria-label="Marcar ${escapeHtml(item.name)} como recebida"><div class="meta"><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.cat)} · previsto dia ${Math.min(item.due, new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0).getDate())} · ${moneyLocal(item.amount)}</small></div><span class="pill ${received ? 'ok' : 'bad'}">${received ? 'RECEBIDO' : 'PENDENTE'}</span><button class="btn" type="button" data-edit-income="${escapeHtml(item.id)}">Editar</button><button class="btn" type="button" onclick="window.granaRemoveIncomeFixed(${id})" title="Excluir receita fixa">×</button></div>`;
     }).join('') || '<div class="empty">Nenhuma receita fixa cadastrada. Adicione uma entrada recorrente acima.</div>';
+  }
+  function renderHomeIncomeDue() {
+    const host = $('homeIncomeDue');
+    const month = monthKey();
+    const lastDay = dim(month);
+    const pending = incomeFixed.filter(item => fixedActive(item, month) && !item.received?.[month])
+      .sort((a, b) => Math.min(a.due, lastDay) - Math.min(b.due, lastDay));
+    host.innerHTML = pending.map(item => {
+      const id = escapeHtml(JSON.stringify(item.id));
+      const name = escapeHtml(item.name);
+      const date = Math.min(item.due, lastDay);
+      return `<div class="home-line">
+        <input class="check" type="checkbox" onchange="window.granaToggleIncomeFixed(${id},this.checked)" aria-label="Marcar ${name} como recebida">
+        <div><strong>${name}</strong><small>Prevista para o dia ${date} · ${escapeHtml(item.cat)}</small></div>
+        <span>${moneyLocal(item.amount)}</span><span class="home-fixed-badge">PENDENTE</span>
+      </div>`;
+    }).join('') || '<div class="empty">Nenhuma receita fixa a receber neste mês.</div>';
   }
   window.granaUnreceive = (id, month) => {
     const item = incomeFixed.find(x => x.id === id);
-    if (item && item.received) { delete item.received[month]; saveIncome(); }
+    if (item?.received) delete item.received[month];
   };
   window.granaToggleIncomeFixed = async function (id, checked) {
     const item = incomeFixed.find(x => x.id === id);
     if (!item) return;
     const m = monthKey();
-    item.received = item.received || {};
-    if (!Array.isArray(appState.data.transactions)) appState.data.transactions = [];
-    const existing = appState.data.transactions.find(t => t.incomeFixedId === id && String(t.date).slice(0, 7) === m);
-    if (existing && !checked) {
-      try { await deleteTransaction(existing); }
-      catch (error) { await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'O recebimento foi mantido.', single: true }); renderIncomeFixed(); return; }
+    try {
+      await applyRecurringConfirmation(id, m, checked);
+      if (checked) item.received[m] = true;
+      else delete item.received[m];
+      save();
+    } catch (error) {
+      renderIncomeFixed();
+      renderHomeIncomeDue();
+      await askConfirm({title:'Não foi possível confirmar a receita',message:error.code === '23505' ?
+        'Há lançamentos legados em conflito para este mês. Revise os lançamentos antes de confirmar.' : error.message,single:true});
     }
-    if (checked && existing) { item.received[m] = true; saveIncome(); renderIncomeFixed(); return; }
-    appState.data.transactions = appState.data.transactions.filter(t => t !== existing);
-    if (checked) {
-      const draft = {
-        id: Date.now() + Math.floor(Math.random() * 10000),
-        type: 'receita',
-        amount: Number(item.amount),
-        desc: item.name,
-        cat: item.cat,
-        date: dueDay(m, item.due),
-        kind: 'fixo',
-        incomeFixedId: id
-      };
-      try { appState.data.transactions.push(await createTransaction(draft)); item.received[m] = true; }
-      catch (error) { await askConfirm({ title: 'Não foi possível registrar', message: error.message, detail: 'A receita continua pendente.', single: true }); renderIncomeFixed(); return; }
-    } else delete item.received[m];
-    saveIncome();
-    save();
-    renderIncomeFixed();
   };
   window.granaRemoveIncomeFixed = async function (id) {
     const item = incomeFixed.find(x => x.id === id);
@@ -2986,102 +3280,227 @@ function initReceitasCategorias() {
       danger: true
     });
     if (!proceed) return;
-    const linked = appState.data.transactions.filter(t => t.incomeFixedId === id);
-    try {
-      for (const transaction of linked) {
-        const { incomeFixedId, ...draft } = transaction;
-        const updated = await updateTransaction(draft);
-        delete transaction.incomeFixedId;
-        Object.assign(transaction, updated);
-      }
-    } catch (error) { await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'A receita fixa foi mantida.', single: true }); return; }
+    try { await archiveRecurrence(item); }
+    catch (error) { await askConfirm({title:'Não foi possível excluir a receita fixa',message:error.message,single:true}); return; }
+    for (const tx of appState.data.transactions) if (tx.recurrenceId === id) delete tx.incomeFixedId;
     incomeFixed = incomeFixed.filter(x => x.id !== id);
-    saveIncome();
     save();
-    renderIncomeFixed();
   };
-  $('incomeFixedForm')?.addEventListener('submit', e => {
+  const incomeForm = $('incomeFixedForm');
+  const incomeSubmit = incomeForm.querySelector('button[type=submit]');
+  const incomeLabel = incomeSubmit.textContent;
+  let editingIncome;
+  let pendingIncome;
+  const cancelIncome = document.createElement('button');
+  cancelIncome.type = 'button';
+  cancelIncome.className = 'btn';
+  cancelIncome.textContent = 'Cancelar edição';
+  cancelIncome.hidden = true;
+  incomeSubmit.after(cancelIncome);
+  const incomeMetadataFields = ['incomeFixedName', 'incomeFixedCat', 'incomeFixedDue'];
+  function resetIncomeForm() {
+    editingIncome = null;
+    incomeForm.reset();
+    $('incomeFixedDue').value = 5;
+    for (const id of incomeMetadataFields) $(id).disabled = false;
+    incomeSubmit.textContent = incomeLabel;
+    cancelIncome.hidden = true;
+  }
+  cancelIncome.onclick = resetIncomeForm;
+  $('incomeFixedList').addEventListener('click', event => {
+    const button = event.target.closest('[data-edit-income]');
+    if (!button || incomeSubmit.disabled) return;
+    const item = incomeFixed.find(row => row.id === button.dataset.editIncome);
+    if (!item) return;
+    editingIncome = item;
+    $('incomeFixedName').value = item.name;
+    $('incomeFixedCat').value = item.cat;
+    $('incomeFixedDue').value = item.due;
+    $('incomeFixedAmount').value = item.amount;
+    for (const id of incomeMetadataFields) $(id).disabled = true;
+    incomeSubmit.textContent = 'Salvar valor';
+    cancelIncome.hidden = false;
+    $('incomeFixedAmount').focus();
+  });
+  incomeForm.addEventListener('submit', async e => {
     e.preventDefault();
+    if (incomeSubmit.disabled) return;
     const name = $('incomeFixedName').value.trim(),
       amount = Number($('incomeFixedAmount').value),
       due = Math.min(31, Math.max(1, Number($('incomeFixedDue').value) || 1));
-    if (!name || !(amount > 0)) return;
-    incomeFixed.push({
-      id: 'rf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      name,
-      amount,
-      cat: $('incomeFixedCat').value,
-      due,
-      start: monthKey(),
-      received: {}
-    });
-    saveIncome();
-    e.target.reset();
-    $('incomeFixedDue').value = 5;
-    renderIncomeFixed();
+    if (!(amount > 0)) return;
+    incomeSubmit.disabled = true;
+    try {
+      if (editingIncome) editingIncome.amount = await editRecurrenceAmount(editingIncome, amount);
+      else {
+        const draft = { name, amount, cat: $('incomeFixedCat').value, due, start: monthKey() };
+        const signature = JSON.stringify(draft);
+        if (pendingIncome?.signature !== signature) pendingIncome = {signature, id: crypto.randomUUID()};
+        const item = await createRecurrence({ ...draft, id: pendingIncome.id }, 'receita');
+        incomeFixed = [...incomeFixed.filter(row => row.id !== item.id), item];
+        pendingIncome = null;
+      }
+      resetIncomeForm();
+      save();
+    } catch (error) {
+      await askConfirm({title:'Não foi possível salvar a receita fixa',message:error.message,single:true});
+    } finally { incomeSubmit.disabled = false; }
   });
-  // Categorias em pequenos badges, lado a lado, com o X posicionado acima à direita.
+  const categoryForm = $('customCategoryForm');
+  const categoryName = $('customCategoryName');
+  const categoryType = $('customCategoryType');
+  const submitCategory = categoryForm.querySelector('button[type="submit"]');
+  const originalSubmitLabel = submitCategory.textContent;
+  const cancelCategory = document.createElement('button');
+  cancelCategory.type = 'button';
+  cancelCategory.className = 'btn';
+  cancelCategory.textContent = 'Cancelar edição';
+  cancelCategory.hidden = true;
+  submitCategory.after(cancelCategory);
+  let editingCategory = null;
+  let categoryReturn;
+
+  function resetCategoryForm() {
+    editingCategory = null;
+    categoryForm.reset();
+    categoryType.disabled = false;
+    cancelCategory.hidden = true;
+    submitCategory.textContent = originalSubmitLabel;
+  }
+  cancelCategory.onclick = () => {
+    const target = categoryReturn;
+    categoryReturn = undefined;
+    resetCategoryForm();
+    if (target) {
+      showPage(target.page);
+      target.select.focus();
+    }
+  };
+
+  function addCategoryShortcut(select, page, getType) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn category-shortcut';
+    button.textContent = 'Crie a sua categoria!';
+    select.after(button);
+    button.onclick = () => {
+      resetCategoryForm();
+      categoryReturn = { select, page };
+      categoryType.value = getType();
+      categoryType.disabled = true;
+      cancelCategory.textContent = 'Voltar ao formulário';
+      cancelCategory.hidden = false;
+      showPage('fixos');
+      categoryName.focus();
+    };
+  }
+  addCategoryShortcut($('txCat'), 'lancamentos', () => $('txType').value);
+  addCategoryShortcut($('incomeFixedCat'), 'fixos', () => 'receita');
 
   function renderCustomCategoryList() {
     const host = $('customCategoryList');
     if (!host) return;
     const groups = ['despesa', 'receita'].map(type => {
-      const rows = orderedCategories(categories[type]).map(name => ({
-        name,
-        isCustom: (custom[type] || []).includes(name)
-      }));
+      const rows = orderedCategories(categories[type]).map(name => findCategory(type, name)).filter(Boolean);
       if (!rows.length) return '';
-      return `<div class="grana-category-group"><span class="grana-category-type">${type === 'despesa' ? 'Despesas' : 'Receitas'}</span><div style="display:flex;flex-wrap:wrap;gap:10px 12px">${rows.map(item => `<span class="grana-category-badge ${item.isCustom ? 'custom' : ''}" title="${item.isCustom ? 'Personalizada' : 'Padrão'}">${escapeHtml(item.name)}<button type="button" aria-label="Excluir categoria ${escapeHtml(item.name)}" title="Excluir categoria" data-remove-category="${escapeHtml(item.name)}" data-category-type="${type}">×</button></span>`).join('')}</div></div>`;
+      const badges = rows.map(item => {
+        const isDefault = item.padrao || defaultCategories[type].some(name => findCategory(type, name)?.id === item.id);
+        const name = escapeHtml(item.nome);
+        const id = escapeHtml(item.id);
+        return `<span class="grana-category-badge ${isDefault ? '' : 'custom'}">${name}
+          ${isDefault ? '' : `<button type="button" aria-label="Editar categoria ${name}" data-edit-category="${id}">✎</button>`}
+          <button type="button" aria-label="Excluir categoria ${name}" data-remove-category="${id}">×</button>
+        </span>`;
+      }).join('');
+      return `<div class="grana-category-group"><span class="grana-category-type">${type === 'despesa' ? 'Despesas' : 'Receitas'}</span><div style="display:flex;flex-wrap:wrap;gap:10px 12px">${badges}</div></div>`;
     }).join('');
     host.innerHTML = groups || '<div class="empty">Nenhuma categoria cadastrada.</div>';
   }
-  $('customCategoryForm')?.addEventListener('submit', e => {
+  categoryForm.addEventListener('submit', async e => {
     e.preventDefault();
-    const name = $('customCategoryName').value.trim(),
-      type = $('customCategoryType').value;
-    if (!name) return;
-    if (categories[type].some(c => c.toLocaleLowerCase('pt-BR') === name.toLocaleLowerCase('pt-BR'))) {
-      void askConfirm({ title: 'Categoria já existente', message: 'Escolha outro nome para cadastrar uma nova categoria.', single: true });
-      return;
+    const name = categoryName.value.trim();
+    if (!name || submitCategory.disabled) return;
+    submitCategory.disabled = true;
+    try {
+      let created;
+      if (editingCategory) await editCategory(editingCategory, name);
+      else created = await createCustomCategory(categoryType.value, name);
+      resetCategoryForm();
+      refreshCategorySelects();
+      renderCustomCategoryList();
+      if (categoryReturn && created) {
+        const { select, page } = categoryReturn;
+        categoryReturn = undefined;
+        showPage(page);
+        select.value = created.nome;
+        select.focus();
+      } else {
+        render();
+      }
+    } catch (error) {
+      await askConfirm({ title: 'Não foi possível salvar a categoria', message: error.code === '23505' ?
+        'Esse nome já é usado no histórico de categorias.' : error.message, single: true });
+    } finally {
+      submitCategory.disabled = false;
     }
-    categories[type].push(name);
-    custom[type] = custom[type] || [];
-    custom[type].push(name);
-    userStorage.setItem('grana_categorias_personalizadas_v1', JSON.stringify(custom));
-    refreshCategorySelects();
-    renderCustomCategoryList();
-    e.target.reset();
   });
   $('customCategoryList')?.addEventListener('click', async e => {
-    const btn = e.target.closest('[data-remove-category]');
-    if (!btn) return;
-    const name = btn.dataset.removeCategory,
-      type = btn.dataset.categoryType;
+    const btn = e.target.closest('[data-remove-category], [data-edit-category]');
+    if (!btn || btn.disabled) return;
+    const category = currentCategories().find(row => row.id === (btn.dataset.removeCategory || btn.dataset.editCategory));
+    if (!category) return;
+    if (btn.dataset.editCategory) {
+      categoryReturn = undefined;
+      editingCategory = category;
+      categoryName.value = category.nome;
+      categoryType.value = category.tipo;
+      categoryType.disabled = true;
+      cancelCategory.textContent = 'Cancelar edição';
+      cancelCategory.hidden = false;
+      submitCategory.textContent = 'Salvar categoria';
+      categoryName.focus();
+      return;
+    }
     const confirmed = await askConfirm({
       title: 'Excluir categoria?',
       message: 'Deseja realmente remover esta categoria das opções futuras?',
-      detail: `${name} · Lançamentos já registrados não serão alterados.`,
+      detail: `${category.nome} · Os lançamentos e orçamentos vinculados serão preservados.`,
       confirmText: 'Confirmar exclusão',
       danger: true
     });
     if (!confirmed) return;
-    const isCustom = (custom[type] || []).includes(name);
-    if (isCustom) {
-      custom[type] = custom[type].filter(c => c !== name);
-      userStorage.setItem('grana_categorias_personalizadas_v1', JSON.stringify(custom));
-    } else {
-      removedDefaults[type] = removedDefaults[type] || [];
-      if (!removedDefaults[type].includes(name)) removedDefaults[type].push(name);
-      userStorage.setItem('grana_categorias_padroes_excluidas_v1', JSON.stringify(removedDefaults));
+    btn.disabled = true;
+    try {
+      await hideCategory(category);
+      if (editingCategory?.id === category.id) resetCategoryForm();
+      refreshCategorySelects();
+      renderCustomCategoryList();
+      render();
+    } catch (error) {
+      await askConfirm({ title: 'Não foi possível ocultar a categoria', message: error.message, single: true });
+    } finally {
+      btn.disabled = false;
     }
-    categories[type] = categories[type].filter(c => c !== name);
-    refreshCategorySelects();
-    renderCustomCategoryList();
   });
+  if (conflicts.length) {
+    const notice = document.createElement('p');
+    notice.className = 'auth-status';
+    notice.role = 'status';
+    notice.textContent = 'Algumas categorias ocultas no navegador já estavam ativas no Supabase. A versão do Supabase foi mantida. Revise a lista de categorias.';
+    categoryForm.before(notice);
+  }
+  if (recurrenceConflicts) {
+    const notice = document.createElement('p');
+    notice.className = 'auth-status';
+    notice.role = 'status';
+    notice.textContent = 'Há competências com lançamentos legados conflitantes. Os lançamentos originais foram mantidos. Revise antes de confirmar esses meses.';
+    incomeForm.before(notice);
+  }
   registerRenderHook(renderIncomeFixed);
-  $('monthFilter')?.addEventListener('change', renderIncomeFixed);
+  registerRenderHook(renderHomeIncomeDue);
   refreshCategorySelects();
   renderIncomeFixed();
+  renderHomeIncomeDue();
   renderCustomCategoryList();
 }
 
@@ -3099,10 +3518,29 @@ function installCompatibility() {
 // Fonte: js/main.js
 
 initAuth(async () => {
+const sidebarToggle = document.getElementById('sidebarToggle');
+const setSidebarCollapsed = collapsed => {
+  document.body.classList.toggle('sidebar-collapsed', collapsed);
+  sidebarToggle.textContent = collapsed ? '›' : '‹';
+  sidebarToggle.setAttribute('aria-label', collapsed ? 'Expandir menu' : 'Recolher menu');
+  sidebarToggle.setAttribute('title', collapsed ? 'Expandir menu' : 'Recolher menu');
+  sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
+};
+sidebarToggle.onclick = () => setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
 installCompatibility();
 initCalculos();
 initEstado();
+const categoryImport = await importLocalCategories(defaultCategories);
 appState.data.transactions = await loadTransactions(appState.data.transactions);
+const recurrenceImport = await importLocalRecurrences(appState.data.fixed, monthNow());
+if (recurrenceImport.imported) appState.data.transactions = await loadTransactions();
+const recurrenceData = await loadRecurrences();
+linkRecurringTransactions(appState.data.transactions, recurrenceData);
+appState.data.fixed = [...appState.data.fixed.filter(item => item.cardPurchaseId !== undefined), ...recurrenceData.fixed];
+if (recurrenceImport.imported && recurrenceImport.conflicts === 0) {
+  try { userStorage.setItem('grana_recorrencias_importacao_v1', new Date().toISOString()); }
+  catch (_) { /* A confirmação remota independe do marcador local. */ }
+}
 cacheState();
 initBackup();
 initAcoes();
@@ -3115,7 +3553,7 @@ initInicializacao();
 
 initCartoesOrcamentos();
 initCalendarioPrivacidadeExcel();
-initReceitasCategorias();
+initReceitasCategorias({ ...categoryImport, income: recurrenceData.income, recurrenceConflicts: recurrenceImport.conflicts });
 
 });
 

@@ -26,10 +26,11 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({
 
 const fmtDate = s => s.split('-').reverse().join('/');
 
-const categories = {
+const defaultCategories = {
   despesa: ['Moradia', 'Alimentação', 'Transporte', 'Saúde', 'Educação', 'Lazer', 'Compras', 'Assinaturas', 'Contas', 'Pets', 'Impostos', 'Investimento', 'Outros'],
   receita: ['Salário', 'Freelance', 'Investimentos', 'Vendas', 'Reembolso', 'Outros']
 };
+const categories = { despesa: [...defaultCategories.despesa], receita: [...defaultCategories.receita] };
 
 const orderedCategories = list => [
   ...list.filter(name => name.toLocaleLowerCase('pt-BR') !== 'outros'),
@@ -75,4 +76,4 @@ function cacheState() {
   catch (_) {/* cache opcional: a persistência financeira principal é remota */}
 }
 
-export { $, R, money, today, monthNow, esc, fmtDate, categories, orderedCategories, appState, save, cacheState, selectedMonth, monthTx, initEstado };
+export { $, R, money, today, monthNow, esc, fmtDate, categories, defaultCategories, orderedCategories, appState, save, cacheState, selectedMonth, monthTx, initEstado };

@@ -4,6 +4,21 @@ import { askConfirm } from './dialogos.js';
 import { cents, dueDate, goalMonthly, goalPlan, uid, ymd } from './calculos.js';
 import { createBackup, restoreBackup, validateBackup } from './backup.js';
 import { createTransaction, deleteTransaction, updateTransaction } from './transacoes.js';
+import { archiveRecurrence, createRecurrence, editRecurrenceAmount, persistRecurrenceConfirmation } from './recorrencias.js';
+
+const pendingConfirmations = new Set();
+async function applyRecurringConfirmation(ruleId, month, checked) {
+  const key = ruleId + ':' + month;
+  if (pendingConfirmations.has(key)) throw Error('Aguarde a confirmação anterior para este mês.');
+  pendingConfirmations.add(key);
+  try {
+    const { occurrenceId, tx } = await persistRecurrenceConfirmation(ruleId, month, checked);
+    appState.data.transactions = appState.data.transactions.filter(item => item.recurrenceMonthId !== occurrenceId);
+    if (tx) appState.data.transactions.push(tx);
+  } finally {
+    pendingConfirmations.delete(key);
+  }
+}
 
 const titles = {
   inicio: 'Visão geral',
@@ -27,9 +42,12 @@ function showPage(p) {
 
 function fillCats() {
   const type = $('txType').value;
-  // Mantém a ordem original das categorias padrão; novas categorias são acrescentadas ao final.
-  $('txCat').innerHTML = orderedCategories(categories[type]).map(c => `<option>${esc(c)}</option>`).join('');
-  $('fixedCat').innerHTML = orderedCategories(categories.despesa).map(c => `<option>${esc(c)}</option>`).join('');
+  for (const [id, list] of [['txCat', categories[type]], ['fixedCat', categories.despesa]]) {
+    const select = $(id);
+    const previous = select.value;
+    select.innerHTML = orderedCategories(list).map(c => `<option>${esc(c)}</option>`).join('');
+    if (list.includes(previous)) select.value = previous;
+  }
 }
 
 function fillFilterCats() {
@@ -82,7 +100,10 @@ async function removeTx(id) {
   if (!okTx) return;
   const t = appState.data.transactions.find(x => x.id === id);
   if (!t) return;
-  try { await deleteTransaction(t); }
+  try {
+    if (t.recurrenceId) await applyRecurringConfirmation(t.recurrenceId, t.recurrenceCompetence, false);
+    else await deleteTransaction(t);
+  }
   catch (error) {
     await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'O lançamento foi mantido. Confira a conexão e tente novamente.', single: true });
     return;
@@ -109,6 +130,19 @@ async function markFixed(id, checked) {
   const f = appState.data.fixed.find(x => x.id === id);
   if (!f) return;
   f.paid = f.paid || {};
+  if (f.remoteRecurrenceId) {
+    try {
+      await applyRecurringConfirmation(f.remoteRecurrenceId, key, checked);
+      if (checked) f.paid[key] = true;
+      else delete f.paid[key];
+      save();
+    } catch (error) {
+      render();
+      await askConfirm({ title: 'Não foi possível confirmar a despesa', message: error.code === '23505' ?
+        'Há lançamentos legados em conflito para este mês. Revise os lançamentos antes de confirmar.' : error.message, single: true });
+    }
+    return;
+  }
   const existing = appState.data.transactions.find(t => t.fixedId === id && t.date.slice(0, 7) === key);
   if (existing && !checked) {
     try { await deleteTransaction(existing); }
@@ -145,6 +179,14 @@ async function removeFixed(id) {
     danger: true
   });
   if (!okFx) return;
+  if (f0?.remoteRecurrenceId) {
+    try { await archiveRecurrence(f0); }
+    catch (error) { await askConfirm({title:'Não foi possível excluir a despesa fixa',message:error.message,single:true}); return; }
+    for (const tx of appState.data.transactions) if (tx.recurrenceId === id) delete tx.fixedId;
+    appState.data.fixed = appState.data.fixed.filter(item => item.id !== id);
+    save();
+    return;
+  }
   const linked = appState.data.transactions.filter(t => t.fixedId === id);
   try {
     for (const transaction of linked) {
@@ -321,22 +363,32 @@ $('editTxForm').onsubmit = async e => {
     await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'As alterações continuam no formulário para uma nova tentativa.', single: true });
   } finally { if (button) button.disabled = false; }
 };
-$('fixedForm').onsubmit = e => {
+let pendingFixed;
+$('fixedForm').onsubmit = async e => {
   e.preventDefault();
-  appState.data.fixed.push({
-    id: uid(),
+  const button = e.submitter || $('fixedForm').querySelector('.formactions button');
+  if (button.disabled) return;
+  const draft = {
     name: $('fixedName').value.trim(),
     amount: cents($('fixedAmount').value) / 100,
     cat: $('fixedCat').value,
     due: Math.min(31, Math.max(1, +$('fixedDue').value || 1)),
-    start: selectedMonth(),
-    // passa a valer a partir do mês selecionado
-    paid: {}
-  });
-  e.target.reset();
-  $('fixedDue').value = 10;
-  fillCats();
-  save();
+    start: selectedMonth()
+  };
+  const signature = JSON.stringify(draft);
+  if (pendingFixed?.signature !== signature) pendingFixed = { signature, id: crypto.randomUUID() };
+  button.disabled = true;
+  try {
+    const fixed = await createRecurrence({ ...draft, id: pendingFixed.id }, 'despesa');
+    appState.data.fixed = [...appState.data.fixed.filter(item => item.id !== fixed.id), fixed];
+    pendingFixed = null;
+    e.target.reset();
+    $('fixedDue').value = 10;
+    fillCats();
+    save();
+  } catch (error) {
+    await askConfirm({title:'Não foi possível salvar a despesa fixa',message:error.message,single:true});
+  } finally { button.disabled = false; }
 };
 ['goalTarget', 'goalSaved', 'goalTime', 'goalUnit'].forEach(id => $(id).addEventListener('input', previewGoal));
 $('goalForm').onsubmit = e => {
@@ -355,12 +407,17 @@ $('goalForm').onsubmit = e => {
   previewGoal();
   save();
 };
-$('fixedEditForm').onsubmit = e => {
+$('fixedEditForm').onsubmit = async e => {
   e.preventDefault();
   const fixed = appState.data.fixed.find(item => String(item.id) === $('fixedEditId').value);
   const amount = Number($('fixedEditAmount').value);
   if (!fixed || !(amount > 0)) return;
-  fixed.amount = amount;
+  const button = e.submitter || $('fixedEditForm').querySelector('button[type=submit]');
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  try { fixed.amount = fixed.remoteRecurrenceId ? await editRecurrenceAmount(fixed, amount) : amount; }
+  catch (error) { await askConfirm({title:'Não foi possível editar a despesa fixa',message:error.message,single:true}); return; }
+  finally { if (button) button.disabled = false; }
   closeModal('fixedEditModal');
   save();
 };
@@ -434,4 +491,4 @@ $('importFile').onchange = e => {
 };
 }
 
-export { titles, showPage, fillCats, fillFilterCats, openModal, closeModal, fillEditCats, openEditTx, removeTx, markFixed, removeFixed, openEditFixed, openGoalContribution, addGoalMonthly, previewGoal, previewEditGoal, openEditGoal, removeGoal, exportJSON, initAcoes };
+export { titles, showPage, fillCats, fillFilterCats, openModal, closeModal, fillEditCats, openEditTx, removeTx, markFixed, removeFixed, openEditFixed, openGoalContribution, addGoalMonthly, previewGoal, previewEditGoal, openEditGoal, removeGoal, exportJSON, initAcoes, applyRecurringConfirmation };

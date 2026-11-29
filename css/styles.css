@@ -74,6 +74,14 @@ body.auth-required .app { visibility: hidden; }
 }
 .brand strong { font: 700 18px var(--fd); letter-spacing: 1.6px; }
 .brand small { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; letter-spacing: 2px; }
+.sidebar-toggle { align-self: flex-end; width: 30px; height: 30px; margin: -18px 2px 14px 0; border: 1px solid var(--line); border-radius: 9px; background: transparent; color: var(--muted); font-size: 22px; line-height: 1; }
+.sidebar-toggle:hover, .sidebar-toggle:focus-visible { color: var(--text); border-color: var(--purple); }
+body.sidebar-collapsed .sidebar { width: 64px; padding-inline: 8px; }
+body.sidebar-collapsed .brand { padding-inline: 2px; justify-content: center; }
+body.sidebar-collapsed .brand > div:last-child, body.sidebar-collapsed .navlabel, body.sidebar-collapsed .nav button span:not(.ico) { display: none; }
+body.sidebar-collapsed .sidebar-toggle { align-self: center; margin-right: 0; }
+body.sidebar-collapsed .nav button { justify-content: center; padding-inline: 0; }
+body.sidebar-collapsed .main { margin-left: 64px; width: calc(100% - 64px); max-width: none; }
 .navlabel { padding: 12px 12px 9px; color: #666579; font-size: 10px; font-weight: 700; letter-spacing: 1.7px; }
 .nav button {
   width: 100%; margin: 3px 0; padding: 12px;
@@ -100,6 +108,7 @@ body.auth-required .app { visibility: hidden; }
 .btn { padding: 10px 15px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font-weight: 600; }
 .btn.primary { border: 0; background: linear-gradient(135deg, #a77bff, #5b2fc0 60%, #3a1c80); box-shadow: 0 7px 20px #6f49c444; }
 .btn:hover { filter: brightness(1.15); }
+.category-shortcut { display: inline-flex; width: auto; margin-top: 9px; padding: 5px 9px; font-size: 11px; font-weight: 500; }
 
 /* ---------- 6. Cards e grades ---------- */
 .grid { display: grid; gap: 16px; }
@@ -196,6 +205,7 @@ body.auth-required .app { visibility: hidden; }
 .daily .value { font-size: 32px; }
 .value, .txamount, .table td.pos, .table td.neg, .gp-item>strong { filter: saturate(.62); opacity: .78; text-shadow: none; }
 .home-followups { margin-top: 16px; }
+.home-goals-card { grid-column: 1 / -1; }
 .home-line, .home-goal { display:flex; align-items:center; gap:12px; padding:12px 0; border-bottom:1px solid #ffffff0a; }
 .home-line:last-child, .home-goal:last-child { border-bottom:0; }
 .home-line > div, .home-goal > div { flex:1; min-width:0; }
@@ -344,7 +354,7 @@ body.auth-required .app { visibility: hidden; }
 .privacy-mode .gp-summary .sub, .privacy-mode .gp-item small, .privacy-mode .gp-item>strong,
 .privacy-mode .gp-month-heading>strong, .privacy-mode .gp-budget-card,
 .privacy-mode .gp-alert, .privacy-mode .cal-event,
-.privacy-mode #homeFixedDue, .privacy-mode #homeGoals { filter: blur(7px); user-select:none; }
+.privacy-mode #homeFixedDue, .privacy-mode #homeIncomeDue, .privacy-mode #homeGoals { filter: blur(7px); user-select:none; }
 
 /* Acesso e recuperação de senha */
 .auth-forgot { display: block; margin: 16px auto 0; padding: 7px 12px; font-size: 12px; line-height: 1.4; }

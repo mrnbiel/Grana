@@ -14,7 +14,8 @@ const uid = () => Date.now() * 1000 + Math.floor(Math.random() * 1000);
 
 const sumC = (arr, f = () => true) => arr.filter(f).reduce((s, x) => s + cents(x.amount), 0);
 
-const fixedActive = (f, m) => f.cardPurchaseId !== undefined ? f.start === m : (f.start || '0000-00') <= m;
+const fixedActive = (f, m) => f.cardPurchaseId !== undefined ? f.start === m :
+  (f.start || '0000-00') <= m && (!f.end || m <= f.end);
 
 const isPaid = (f, m) => !!(f.paid && f.paid[m]);
 

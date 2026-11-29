@@ -5,6 +5,7 @@ import { writeRecords } from '../core/backup.js';
 import { askConfirm } from '../core/dialogos.js';
 import { showPage, titles } from '../core/acoes.js';
 import { deleteTransaction } from '../core/transacoes.js';
+import { findCategory } from '../core/categorias-persistencia.js';
 
 /* GRANA PLUS — módulos complementares isolados do código original. */
 function initCartoesOrcamentos() {
@@ -442,10 +443,17 @@ function initCartoesOrcamentos() {
     const all = state.purchases.map(p => { const usedCard = state.cards.find(c => c.id === p.cardId); const usedColor = p.cardColor || cardColor(usedCard || {}, state.cards.indexOf(usedCard)); return `<div class="gp-item"><div class="gp-meta"><strong class="gp-purchase-desc">${escp(p.desc)}</strong><small class="gp-purchase-card-label" style="--purchase-color:${usedColor}"><i class="gp-purchase-card-dot" aria-hidden="true"></i>${escp(usedCard?.name || 'Cartão removido')} · ${p.parts} parcela(s) · ${escp(p.category)}</small></div><strong>${brl(p.amount)}</strong><button class="btn" data-gp-action="delete-purchase" data-id="${p.id}">Excluir</button></div>`; }).join('');
     if (all) $p('gpInvoices').innerHTML += '<h4 class="sectiontitle" style="margin-top:18px">Todas as compras</h4>' + all;
   }
+  function spentForBudget(transactions, budget, month) {
+    const categoryId = findCategory('despesa', budget.category)?.id;
+    return transactions.filter(tx =>
+      tx.type === 'despesa' && tx.date?.slice(0, 7) === month &&
+      (tx.categoryId && categoryId ? tx.categoryId === categoryId : tx.cat === budget.category)
+    ).reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
+  }
   function budgetAlertItems(month) {
     const tx = typeof appState.data !== 'undefined' && Array.isArray(appState.data.transactions) ? appState.data.transactions : [];
     return state.budgets.filter(b => b.month === month).flatMap(b => {
-      const spent = tx.filter(t => t.type === 'despesa' && t.cat === b.category && t.date?.slice(0, 7) === month).reduce((sum, t) => sum + Number(t.amount || 0), 0);
+      const spent = spentForBudget(tx, b, month);
       const pct = b.limit ? spent / b.limit * 100 : 0;
       if (pct >= 100) return [`<div class="alert">⚠ Orçamento de <b>${escp(b.category)}</b> atingido: ${brl(spent)} de ${brl(b.limit)}.</div>`];
       if (pct >= 80) return [`<div class="alert warn">⚠ Orçamento de <b>${escp(b.category)}</b> em ${pct.toFixed(0)}%: ${brl(spent)} de ${brl(b.limit)}.</div>`];
@@ -459,7 +467,7 @@ function initCartoesOrcamentos() {
     const tx = typeof appState.data !== 'undefined' && Array.isArray(appState.data.transactions) ? appState.data.transactions : [];
     const list = state.budgets.filter(b => b.month === month);
     const cards = list.map(b => {
-      const spent = tx.filter(t => t.type === 'despesa' && t.cat === b.category && t.date?.slice(0, 7) === month).reduce((s, t) => s + Number(t.amount || 0), 0);
+      const spent = spentForBudget(tx, b, month);
       const pct = b.limit ? spent / b.limit * 100 : 0;
       const status = pct >= 100 ? 'Limite atingido' : pct >= 80 ? 'Atenção: perto do limite' : pct >= 50 ? 'Metade do orçamento utilizado' : 'Dentro do planejado';
       const color = pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--gold)' : 'linear-gradient(90deg,#9a6bff,#2ee6a0)';
