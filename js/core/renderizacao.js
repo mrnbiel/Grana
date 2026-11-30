@@ -55,7 +55,7 @@ function renderHomeGoals() {
     const pct = Math.min(100, g.target ? g.saved / g.target * 100 : 0);
     const contribution = g.contributions?.[month] ?? 0;
     const status = gm.remaining <= 0 ? 'Meta atingida' : gm.dleft < 0 ? 'Prazo vencido' : `Faltam ${money(gm.remaining)} · ${money(gm.monthly)}/mês`;
-    return `<div class="home-goal"><div class="goalhead"><strong>${esc(g.name)}</strong><small>${pct.toFixed(0)}%</small></div><div class="progress"><span style="width:${pct}%"></span></div><div class="goalhead"><small>${money(g.saved)} de ${money(g.target)}</small><small>${esc(status)}</small></div><div class="home-goal-month"><small>${contribution ? 'Aporte de ' + month + ': ' + money(contribution) : 'Sem aporte em ' + month}</small></div><div class="home-goal-actions"><button class="btn" type="button" onclick="addGoalMonthly(${g.id})" ${contribution || gm.remaining <= 0 ? 'disabled' : ''}>Adicionar aporte mensal</button><button class="btn" type="button" onclick="openGoalContribution(${g.id})" ${gm.remaining <= 0 ? 'disabled' : ''}>Adicionar aporte mensal variável</button></div></div>`;
+    return `<div class="home-goal"><div class="goalhead"><strong>${esc(g.name)}</strong><small>${pct.toFixed(0)}%</small></div><div class="progress"><span style="width:${pct}%"></span></div><div class="goalhead"><small>${money(g.saved)} de ${money(g.target)}</small><small>${esc(status)}</small></div><div class="home-goal-month"><small>${contribution ? 'Aporte de ' + month + ': ' + money(contribution) : 'Sem aporte em ' + month}</small></div><div class="home-goal-actions"><button class="btn" type="button" onclick="addGoalMonthly(${esc(JSON.stringify(g.id))})" ${contribution || gm.remaining <= 0 ? 'disabled' : ''}>Adicionar aporte mensal</button><button class="btn" type="button" onclick="openGoalContribution(${esc(JSON.stringify(g.id))})" ${gm.remaining <= 0 ? 'disabled' : ''}>Adicionar aporte mensal variável</button></div></div>`;
   }).join('') || '<div class="empty">Você ainda não criou metas.</div>';
 }
 
@@ -123,8 +123,8 @@ function renderTransactions(tx) {
       <td>${fmtDate(t.date)}</td>
       <td class="${t.type === 'receita' ? 'pos' : 'neg'}">${t.type === 'receita' ? '+' : '−'} ${money(t.amount)}</td>
       <td class="rowactions">
-        ${t.fixedId || t.goalId || t.incomeFixedId || (t.databaseOrigin && t.databaseOrigin !== 'manual') ? '' : `<button onclick="openEditTx(${esc(JSON.stringify(t.id))})" title="Editar" aria-label="Editar lançamento">✎</button>`}
-        ${t.databaseOrigin && t.databaseOrigin !== 'manual' && !t.recurrenceId ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
+        ${!t.contributionId && (t.fixedId || t.goalId || t.incomeFixedId || (t.databaseOrigin && t.databaseOrigin !== 'manual')) ? '' : `<button onclick="openEditTx(${esc(JSON.stringify(t.id))})" title="Editar" aria-label="Editar lançamento">✎</button>`}
+        ${t.databaseOrigin && t.databaseOrigin !== 'manual' && !t.recurrenceId && !t.contributionId ? '' : `<button onclick="removeTx(${esc(JSON.stringify(t.id))})" title="Excluir" aria-label="Excluir lançamento">×</button>`}
       </td>
     </tr>`).join('') || '<tr><td colspan="4" class="empty">Nenhum lançamento encontrado com estes filtros.</td></tr>';
 }
@@ -193,6 +193,15 @@ function renderGoals() {
     const pct = Math.min(100, g.saved / g.target * 100);
     const status = gm.remaining <= 0 ? 'Meta atingida' : gm.dleft < 0 ? 'Prazo vencido · faltam ' + money(gm.remaining) : money(gm.monthly) + '/mês';
     const restante = gm.dleft >= 0 ? ' · ' + (gm.months >= 1 ? gm.months.toFixed(1).replace('.', ',') + ' meses' : gm.dleft + ' dia(s)') + ' restantes' : '';
+    const history = Object.entries(g.contributions || {}).filter(([, amount]) => Number(amount) > 0)
+      .sort(([a], [b]) => b.localeCompare(a)).map(([month, amount]) => `
+        <div class="goal-contribution">
+          <span><strong>${esc(month.slice(5, 7) + '/' + month.slice(0, 4))}</strong><small>${money(amount)}</small></span>
+          <span class="goal-contribution-actions">
+            <button class="btn" type="button" onclick="openGoalContribution(${esc(JSON.stringify(g.id))}, '${esc(month)}')">Editar</button>
+            <button class="btn" type="button" onclick="removeGoalContribution(${esc(JSON.stringify(g.id))}, '${esc(month)}')">Excluir</button>
+          </span>
+        </div>`).join('');
     return `
     <div class="goal">
       <div class="goalhead"><strong>${esc(g.name)}</strong><small>${pct.toFixed(0)}%</small></div>
@@ -200,9 +209,10 @@ function renderGoals() {
       <div class="goalhead"><small>${money(g.saved)} de ${money(g.target)}</small><small>${status}</small></div>
       <div class="sub" style="margin-top:6px">Prazo: ${fmtDate(g.deadline)}${restante}</div>
       <div class="goalactions">
-        <button class="btn" onclick="openEditGoal(${g.id})">✎ Editar meta</button>
-        <button class="btn" onclick="removeGoal(${g.id})">Excluir</button>
+        <button class="btn" onclick="openEditGoal(${esc(JSON.stringify(g.id))})">✎ Editar meta</button>
+        <button class="btn" onclick="removeGoal(${esc(JSON.stringify(g.id))})">Excluir</button>
       </div>
+      ${history ? `<div class="goal-contributions"><div class="sub">Histórico de aportes</div>${history}</div>` : ''}
     </div>`;
   }).join('') || '<div class="empty">Você ainda não criou metas.</div>';
 }

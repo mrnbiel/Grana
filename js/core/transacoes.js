@@ -23,7 +23,7 @@ function stableOrigin(tx) {
   return /^(tx_|legacy:)/.test(current) ? current : `legacy:${deviceId()}:${current}`;
 }
 function toRow(tx) {
-  const known = new Set(['id','originId','remoteId','categoryId','type','amount','desc','cat','date','note','databaseOrigin','recurrenceMonthId','installmentId','contributionId','categoria_nome']);
+  const known = new Set(['id','originId','remoteId','updatedAt','categoryId','type','amount','desc','cat','date','note','databaseOrigin','recurrenceMonthId','installmentId','contributionId','categoria_nome']);
   return {
     origem_id: stableOrigin(tx), categoria_id: tx.categoryId || null, tipo: tx.type,
     descricao: tx.desc.trim(), valor: Math.round(Number(tx.amount) * 100) / 100,
@@ -42,7 +42,7 @@ function fromRow(row) {
     categoryId: row.categoria_id, date: row.data_transacao, note: row.observacao || '',
     databaseOrigin: row.origem, recurrenceMonthId: row.recorrencia_mes_id,
     installmentId: row.parcela_id, contributionId: row.aporte_id,
-    remoteId: row.id
+    remoteId: row.id, updatedAt: row.atualizado_em
   };
 }
 function cache(data) {

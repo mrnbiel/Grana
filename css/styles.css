@@ -231,6 +231,12 @@ body.sidebar-collapsed .main { margin-left: 64px; width: calc(100% - 64px); max-
 .goalhead small { color: var(--muted); }
 .goal .progress { margin: 10px 0 6px; }
 .goalactions { display: flex; gap: 8px; margin-top: 10px; }
+.goal-contributions { margin-top: 14px; border-top: 1px solid #ffffff16; padding-top: 10px; }
+.goal-contribution { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid #ffffff0a; }
+.goal-contribution > span:first-child { display: flex; flex-direction: column; gap: 3px; }
+.goal-contribution small { color: var(--muted); }
+.goal-contribution-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.goal-contribution-actions .btn { padding: 6px 9px; font-size: 11px; }
 
 /* ---------- 15. Calculadoras ---------- */
 .calcresult { margin-top: 14px; padding: 16px; border-radius: 12px; border: 1px solid var(--line); background: #0d0d16; }

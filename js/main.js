@@ -18,6 +18,7 @@ import { importLocalCategories } from './core/categorias-persistencia.js';
 import { loadTransactions } from './core/transacoes.js';
 import { importLocalRecurrences, linkRecurringTransactions, loadRecurrences } from './core/recorrencias.js';
 import { userStorage } from './core/armazenamento.js';
+import { loadGoals } from './core/metas.js';
 
 initAuth(async () => {
 const sidebarToggle = document.getElementById('sidebarToggle');
@@ -38,6 +39,8 @@ const recurrenceImport = await importLocalRecurrences(appState.data.fixed, month
 if (recurrenceImport.imported) appState.data.transactions = await loadTransactions();
 const recurrenceData = await loadRecurrences();
 linkRecurringTransactions(appState.data.transactions, recurrenceData);
+appState.data.goals = await loadGoals(appState.data.goals);
+appState.data.transactions = await loadTransactions();
 appState.data.fixed = [...appState.data.fixed.filter(item => item.cardPurchaseId !== undefined), ...recurrenceData.fixed];
 if (recurrenceImport.imported && recurrenceImport.conflicts === 0) {
   try { userStorage.setItem('grana_recorrencias_importacao_v1', new Date().toISOString()); }

@@ -1,9 +1,10 @@
 import { $, appState, categories, esc, fmtDate, money, orderedCategories, save, selectedMonth, today } from './estado.js';
 import { render } from './renderizacao.js';
+import { createGoal, updateGoal, deleteGoal, saveContribution, editContributionTransaction, loadGoals } from './metas.js';
 import { askConfirm } from './dialogos.js';
 import { cents, dueDate, goalMonthly, goalPlan, uid, ymd } from './calculos.js';
 import { createBackup, restoreBackup, validateBackup } from './backup.js';
-import { createTransaction, deleteTransaction, updateTransaction } from './transacoes.js';
+import { createTransaction, deleteTransaction, updateTransaction, loadTransactions } from './transacoes.js';
 import { archiveRecurrence, createRecurrence, editRecurrenceAmount, persistRecurrenceConfirmation } from './recorrencias.js';
 
 const pendingConfirmations = new Set();
@@ -76,9 +77,15 @@ function fillEditCats(selected) {
 
 function openEditTx(id) {
   const t = appState.data.transactions.find(x => x.id === id);
-  if (!t || t.fixedId || t.goalId || (t.databaseOrigin && t.databaseOrigin !== 'manual')) return; // pagamentos vinculados são editados em sua origem
+  const contribution = !!t?.contributionId;
+  if (!t || (!contribution && (t.fixedId || t.goalId || (t.databaseOrigin && t.databaseOrigin !== 'manual')))) return;
   appState.editingTxId = id;
   $('editType').value = t.type;
+  $('editType').disabled = contribution;
+  $('txModalTitle').textContent = contribution ? 'Editar lançamento de aporte' : 'Editar lançamento';
+  $('txModal').querySelector('.sectiondesc').textContent = contribution
+    ? 'O valor também atualiza a meta. A data deve permanecer no mês do aporte e o tipo deve ser despesa.'
+    : 'Altere os dados e salve. Os totais, gráficos e avisos são recalculados automaticamente.';
   fillEditCats(t.cat);
   $('editAmount').value = t.amount;
   $('editDesc').value = t.desc;
@@ -100,6 +107,19 @@ async function removeTx(id) {
   if (!okTx) return;
   const t = appState.data.transactions.find(x => x.id === id);
   if (!t) return;
+  if (t.contributionId || (t.goalId && t.goalContributionMonth)) {
+    const goal = appState.data.goals.find(item => String(item.id) === String(t.goalId) ||
+      Object.values(item.contributionIds || {}).includes(t.contributionId));
+    const month = Object.keys(goal?.contributionIds || {})
+      .find(key => goal.contributionIds[key] === t.contributionId) || t.goalContributionMonth;
+    if (!goal) {
+      await askConfirm({ title:'Não foi possível excluir', message:'A meta vinculada não está disponível. Recarregue a página.', single:true });
+      return;
+    }
+    try { await saveGoalContribution(goal, month, 0); }
+    catch (error) { await askConfirm({ title:'Não foi possível excluir', message:error.message, single:true }); }
+    return;
+  }
   try {
     if (t.recurrenceId) await applyRecurringConfirmation(t.recurrenceId, t.recurrenceCompetence, false);
     else await deleteTransaction(t);
@@ -114,13 +134,6 @@ async function removeTx(id) {
     if (f && f.paid) delete f.paid[t.date.slice(0, 7)];
   }
   if (t && t.incomeFixedId && window.granaUnreceive) window.granaUnreceive(t.incomeFixedId, t.date.slice(0, 7));
-  if (t && t.goalId && t.goalContributionMonth) {
-    const goal = appState.data.goals.find(item => item.id === t.goalId);
-    if (goal?.contributions) {
-      goal.saved = Math.max(0, Number(goal.saved || 0) - Number(goal.contributions[t.goalContributionMonth] || 0));
-      delete goal.contributions[t.goalContributionMonth];
-    }
-  }
   appState.data.transactions = appState.data.transactions.filter(x => x.id !== id);
   save();
 }
@@ -210,10 +223,10 @@ function openEditFixed(id) {
   $('fixedEditAmount').focus();
 }
 
-function openGoalContribution(id) {
+function openGoalContribution(id, selectedContributionMonth) {
   const goal = appState.data.goals.find(item => item.id === id);
   if (!goal) return;
-  const month = selectedMonth() || monthNow();
+  const month = selectedContributionMonth || selectedMonth() || monthNow();
   $('contributionGoalId').value = id;
   $('contributionMonth').value = month;
   fillGoalContributionAmount();
@@ -226,23 +239,26 @@ function fillGoalContributionAmount() {
   const goal = appState.data.goals.find(item => String(item.id) === $('contributionGoalId').value);
   const month = $('contributionMonth').value;
   $('contributionAmount').value = goal?.contributions?.[month] ?? '';
+  $('goalContributionModal').querySelector('h3').textContent = goal?.contributions?.[month] ? 'Editar aporte mensal' : 'Adicionar aporte mensal variável';
 }
 
 async function saveGoalContribution(goal, month, amount) {
-  goal.contributions = goal.contributions || {};
-  const previous = Number(goal.contributions[month] || 0);
-  goal.contributions[month] = amount;
-  goal.saved = Math.max(0, Number(goal.saved || 0) + amount - previous);
-  const existing = appState.data.transactions.find(t => t.goalId === goal.id && t.goalContributionMonth === month);
-  if (amount === 0) {
-    if (existing) await deleteTransaction(existing);
-    appState.data.transactions = appState.data.transactions.filter(t => t !== existing);
-  } else if (existing) {
-    Object.assign(existing, await updateTransaction({ ...existing, amount, date: dueDate(month, new Date().getDate()) }));
-  } else {
-    appState.data.transactions.push(await createTransaction({id:uid(),type:'despesa',amount,desc:`Aporte mensal - ${goal.name}`,cat:'Investimento',date:dueDate(month,new Date().getDate()),kind:'variavel',goalId:goal.id,goalContributionMonth:month}));
-  }
+  const date = goal.contributionDates?.[month] || dueDate(month, new Date().getDate());
+  Object.assign(goal, await saveContribution(goal, month, amount, date));
+  appState.data.transactions = await loadTransactions();
   save();
+}
+
+async function removeGoalContribution(id, month) {
+  const goal = appState.data.goals.find(item => item.id === id);
+  const amount = goal?.contributions?.[month];
+  if (!goal || !(amount > 0)) return;
+  const confirmed = await askConfirm({ title:'Excluir aporte',
+    message:'Excluir este aporte e a despesa correspondente? Esta ação não pode ser desfeita.',
+    detail:`${goal.name} · ${month} · ${money(amount)}`, confirmText:'Excluir', danger:true });
+  if (!confirmed) return;
+  try { await saveGoalContribution(goal, month, 0); }
+  catch (error) { await askConfirm({ title:'Não foi possível excluir o aporte', message:error.message, single:true }); }
 }
 
 async function addGoalMonthly(id) {
@@ -253,7 +269,8 @@ async function addGoalMonthly(id) {
   const amount = Math.round(plan.monthly * 100) / 100;
   if (!(amount > 0)) return;
   const confirmed = await askConfirm({title:'Adicionar aporte mensal',message:'Registrar o valor mensal planejado como despesa variável?',detail:`${goal.name} · ${month} · ${money(amount)}`,confirmText:'Adicionar'});
-  if (confirmed) await saveGoalContribution(goal, month, amount);
+  if (confirmed) try { await saveGoalContribution(goal, month, amount); }
+  catch (error) { await askConfirm({ title:'Não foi possível salvar', message:error.message, single:true }); }
 }
 
 function previewGoal() {
@@ -289,8 +306,8 @@ async function removeGoal(id) {
     danger: true
   });
   if (okGl) {
-    appState.data.goals = appState.data.goals.filter(g => g.id !== id);
-    save();
+    try { await deleteGoal(g0); appState.data.transactions = await loadTransactions(); appState.data.goals = appState.data.goals.filter(g => g.id !== id); save(); }
+    catch (error) { await askConfirm({ title:'Não foi possível excluir', message:error.message, single:true }); }
   }
 }
 
@@ -357,8 +374,15 @@ $('editTxForm').onsubmit = async e => {
   const button = e.submitter || e.target.querySelector('[type=submit]');
   if (button) button.disabled = true;
   try {
-    const saved = await updateTransaction(draft);
-    Object.assign(t, saved); closeModal('txModal'); save();
+    if (t.contributionId) {
+      await editContributionTransaction(t, draft);
+      appState.data.transactions = await loadTransactions();
+      appState.data.goals = await loadGoals();
+    } else {
+      const saved = await updateTransaction(draft);
+      Object.assign(t, saved);
+    }
+    closeModal('txModal'); save();
   } catch (error) {
     await askConfirm({ title: 'Não foi possível atualizar', message: error.message, detail: 'As alterações continuam no formulário para uma nova tentativa.', single: true });
   } finally { if (button) button.disabled = false; }
@@ -391,21 +415,31 @@ $('fixedForm').onsubmit = async e => {
   } finally { button.disabled = false; }
 };
 ['goalTarget', 'goalSaved', 'goalTime', 'goalUnit'].forEach(id => $(id).addEventListener('input', previewGoal));
-$('goalForm').onsubmit = e => {
+let pendingGoal;
+$('goalForm').onsubmit = async e => {
   e.preventDefault();
+  const button = e.submitter || e.target.querySelector('[type=submit]');
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
   const n = Math.max(1, +$('goalTime').value || 1);
   const pl = goalPlan(+$('goalTarget').value, +$('goalSaved').value, n, $('goalUnit').value, new Date());
-  appState.data.goals.push({
-    id: uid(),
+  const signature = JSON.stringify([$('goalName').value, $('goalTarget').value, $('goalSaved').value, $('goalTime').value, $('goalUnit').value]);
+  if (pendingGoal?.signature !== signature) pendingGoal = { signature, legacyId: String(uid()) };
+  try {
+  appState.data.goals.push(await createGoal({
+    legacyId: pendingGoal.legacyId,
     name: $('goalName').value.trim(),
     target: +$('goalTarget').value,
     saved: +$('goalSaved').value || 0,
     deadline: ymd(pl.deadline)
-  });
+  }));
+  pendingGoal = null;
   e.target.reset();
   $('goalTime').value = 6;
   previewGoal();
   save();
+  } catch (error) { await askConfirm({ title:'Não foi possível criar a meta', message:error.message, single:true }); }
+  finally { if (button) button.disabled = false; }
 };
 $('fixedEditForm').onsubmit = async e => {
   e.preventDefault();
@@ -427,23 +461,28 @@ $('goalContributionForm').onsubmit = async e => {
   const month = $('contributionMonth').value;
   const amount = Number($('contributionAmount').value);
   if (!goal || !/^\d{4}-\d{2}$/.test(month) || !(amount >= 0)) return;
+  const button = e.submitter || e.target.querySelector('[type=submit]');
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
   try { await saveGoalContribution(goal, month, amount); closeModal('goalContributionModal'); }
   catch (error) { await askConfirm({ title: 'Não foi possível salvar', message: error.message, detail: 'Os dados foram mantidos para uma nova tentativa.', single: true }); }
+  finally { if (button) button.disabled = false; }
 };
 $('contributionMonth').addEventListener('change', fillGoalContributionAmount);
 ['editGoalTarget', 'editGoalSaved', 'editGoalDeadline'].forEach(id => $(id).addEventListener('input', previewEditGoal));
-$('editGoalForm').onsubmit = e => {
+$('editGoalForm').onsubmit = async e => {
   e.preventDefault();
   const g = appState.data.goals.find(x => x.id === appState.editingGoalId);
   const target = +$('editGoalTarget').value;
   const saved = +$('editGoalSaved').value;
   if (!g || !(target > 0) || !(saved >= 0) || !$('editGoalDeadline').value) return;
-  g.name = $('editGoalName').value.trim() || g.name;
-  g.target = target;
-  g.saved = saved;
-  g.deadline = $('editGoalDeadline').value;
-  closeModal('goalModal');
-  save();
+  const button = e.submitter || e.target.querySelector('[type=submit]');
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  try { Object.assign(g, await updateGoal({ ...g, previousSaved:g.saved, name:$('editGoalName').value.trim() || g.name,
+    target, saved, deadline:$('editGoalDeadline').value })); closeModal('goalModal'); save(); }
+  catch (error) { await askConfirm({ title:'Não foi possível atualizar', message:error.message, single:true }); }
+  finally { if (button) button.disabled = false; }
 };
 document.querySelectorAll('.modal-overlay').forEach(o => {
   o.addEventListener('click', e => {
@@ -491,4 +530,4 @@ $('importFile').onchange = e => {
 };
 }
 
-export { titles, showPage, fillCats, fillFilterCats, openModal, closeModal, fillEditCats, openEditTx, removeTx, markFixed, removeFixed, openEditFixed, openGoalContribution, addGoalMonthly, previewGoal, previewEditGoal, openEditGoal, removeGoal, exportJSON, initAcoes, applyRecurringConfirmation };
+export { titles, showPage, fillCats, fillFilterCats, openModal, closeModal, fillEditCats, openEditTx, removeTx, markFixed, removeFixed, openEditFixed, openGoalContribution, removeGoalContribution, addGoalMonthly, previewGoal, previewEditGoal, openEditGoal, removeGoal, exportJSON, initAcoes, applyRecurringConfirmation };

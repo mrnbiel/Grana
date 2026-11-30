@@ -1,7 +1,8 @@
 const SESSION_CHANGED = 'GRANA_SESSION_CHANGED';
 
 function persistenceError(message, cause) {
-  const error = new Error(message);
+  const detail = typeof cause?.message === 'string' ? cause.message.trim() : '';
+  const error = new Error(detail ? `${message} ${detail}${cause?.code ? ` (código ${cause.code})` : ''}` : message);
   error.cause = cause;
   error.code = cause?.code;
   return error;
