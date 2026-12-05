@@ -1,3 +1,4 @@
+import { appState } from './estado.js';
 import { userStorage } from './armazenamento.js';
 import { persistence } from './persistencia.js';
 import { categoryNameById, ensureCategory, loadCategories } from './categorias-persistencia.js';
@@ -79,6 +80,12 @@ async function loadTransactions(localTransactions = []) {
   cache(remoteSnapshot);
   return clone(remoteSnapshot);
 }
+async function refreshInstallmentTransactions() {
+  const rows = await loadTransactions();
+  const installments = rows.filter(t => t.installmentId);
+  const linkedIds = new Set(installments.map(t => t.remoteId));
+  return [...appState.data.transactions.filter(t => !t.installmentId && !linkedIds.has(t.remoteId)), ...installments];
+}
 async function createTransaction(tx) {
   if (!validTransaction(tx)) throw Error('Confira tipo, descrição, valor, data e categoria.');
   const originId = tx.originId || `tx_${crypto.randomUUID()}`;
@@ -103,4 +110,4 @@ async function deleteTransaction(tx) {
   await persistence.remove(TABLE, tx.remoteId); remoteSnapshot = remoteSnapshot.filter(item => item.remoteId !== tx.remoteId);
 }
 const getRemoteSnapshot = () => clone(remoteSnapshot);
-export { validTransaction, toRow, fromRow, loadTransactions, createTransaction, updateTransaction, deleteTransaction, getRemoteSnapshot };
+export { refreshInstallmentTransactions, validTransaction, toRow, fromRow, loadTransactions, createTransaction, updateTransaction, deleteTransaction, getRemoteSnapshot };

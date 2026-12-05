@@ -149,8 +149,63 @@ async function checkCategoryImport() {
   assert.equal(categoryContext.api.findCategory('despesa','Academia'),undefined);
 }
 
-Promise.all([checkSessionChange(), checkCategoryImport()]).then(() => {
-  console.log('PASSOU: regressões da Etapa 1, troca de sessão, categorias simuladas, vínculo de recorrências e competência mensal.');
+async function checkGoalMigration() {
+  const cache = new Map();
+  const calls = [];
+  const goal = { id:123, name:' Reserva ', target:120, saved:30.35,
+    deadline:'2028-12-31', contributions:{'2028-02':12.34,'2028-03':8.01} };
+  const goalRow = { id:'meta-1', legado_id:'123', nome:'Reserva', valor_alvo:'120.00',
+    valor_inicial:'10.00', prazo:'2028-12-31', status:'ativa', atualizado_em:'2028-03-01T12:00:00Z' };
+  const row = (id, month, value) => ({ id, meta_id:'meta-1', competencia:month+'-01',
+    valor:value, data_aporte:month+'-10' });
+  const rows = { metas:[goalRow], aportes_meta:[
+    row('aporte-1','2028-02','12.34'), row('aporte-2','2028-03','8.01'),
+    {...row('aporte-3','2028-02','999.00'), meta_id:'outra-meta'}
+  ] };
+  let selectError;
+  const ctx = vm.createContext({
+    userStorage:{getItem:key=>cache.get(key)??null,setItem:(key,value)=>cache.set(key,value)},
+    ensureCategory:async (type,name)=>{
+      assert.equal(type,'despesa');
+      assert.equal(name,'Investimento');
+      return {id:'cat-1'};
+    },
+    persistence:{
+      async rpc(name,args) { calls.push([name,JSON.parse(JSON.stringify(args))]); },
+      async select(table,_,configure) {
+        if (selectError) throw selectError;
+        const query = {order:column=>{ assert.equal(column,'id'); return query; },
+          range:(from,to)=>rows[table].slice(from,to+1)};
+        return configure(query);
+      }
+    }
+  });
+  const source = stripModules(fs.readFileSync(path.join(root,'js/core/metas.js'),'utf8'));
+  vm.runInContext(source+'\nthis.api={loadGoals,saveContribution};',ctx);
+  const result = await ctx.api.loadGoals([goal]);
+  const input = calls[0][1].registros[0];
+  assert.equal(calls[0][0],'grana_importar_metas');
+  assert.equal(input.valor_inicial,'10.00');
+  assert.deepEqual(input.aportes,[{competencia:'2028-02-01',valor:'12.34'},{competencia:'2028-03-01',valor:'8.01'}]);
+  assert.equal(result.length,1);
+  assert.equal(result[0].saved,30.35);
+  assert.equal(result[0].contributionIds['2028-02'],'aporte-1');
+  const backup = cache.get('grana_metas_backup_pre_supabase_v1');
+  assert.deepEqual(JSON.parse(backup).goals,[goal]);
+  await ctx.api.loadGoals(result);
+  assert.equal(calls.length,1,'Não deve reimportar metas remotas');
+  await assert.rejects(ctx.api.loadGoals([{...goal,saved:1}]),/aportes maiores/);
+  assert.equal(calls.length,1,'Não deve gravar um histórico inconsistente');
+  assert.equal(cache.get('grana_metas_backup_pre_supabase_v1'),backup,'O backup original deve permanecer');
+  await ctx.api.saveContribution(result[0],'2028-02',0,'2028-02-10');
+  assert.deepEqual(calls[1],['grana_salvar_aporte',{meta:'meta-1',mes:'2028-02-01',
+    valor_aporte:0,data_lancamento:'2028-02-10',categoria:'cat-1'}]);
+  selectError = new Error('conexão interrompida');
+  await assert.rejects(ctx.api.loadGoals(),/conexão interrompida/);
+}
+
+Promise.all([checkSessionChange(), checkCategoryImport(), checkGoalMigration()]).then(() => {
+  console.log('PASSOU: regressões da Etapa 1, troca de sessão, categorias simuladas, recorrências e migração simulada de metas e aportes.');
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;

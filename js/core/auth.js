@@ -30,7 +30,14 @@ async function initAuth(onReady) {
   const $ = id => document.getElementById(id);
   const db = window.granaDB;
   let user = null, profile = null, epoch = 0, activeId = null;
-  let completion = false;
+  let completion = false, reloading = false;
+  function reloadSession() {
+    if (reloading) return;
+    reloading = true;
+    gate();
+    delete window.granaUserId;
+    location.reload();
+  }
   for (const id of ['registerBirth', 'registerCpf']) {
     $(id).closest('.auth-field').hidden = true;
     $(id).required = false;
@@ -82,7 +89,7 @@ async function initAuth(onReady) {
   };
   const show = async session => {
     const ticket = ++epoch;
-    if (activeId && session?.user?.id !== activeId) { location.reload(); return; }
+    if (activeId && session?.user?.id !== activeId) { reloadSession(); return; }
     user = session?.user || null; gate();
     if (!user) return;
     if (recovering) { recoveryGate(); return; }
@@ -203,10 +210,10 @@ async function initAuth(onReady) {
     gate(); ++epoch;
     const {error}=await db.auth.signOut();
     if(error) { message('loginError',errorText(error)); return; }
-    location.reload();
+    reloadSession();
   };
   db.auth.onAuthStateChange((event,session) => {
-    if(event==='SIGNED_OUT' || (activeId && session?.user?.id!==activeId)) { gate(); location.reload(); }
+    if(event==='SIGNED_OUT' || (activeId && session?.user?.id!==activeId)) { reloadSession(); }
     if(event==='PASSWORD_RECOVERY') { recovering=true; user=session.user; setTimeout(recoveryGate,0); }
     if(event==='TOKEN_REFRESHED') user=session.user;
   });

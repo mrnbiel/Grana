@@ -1,4 +1,5 @@
--- Execute no projeto de teste após 202611290004_metas.sql. Tudo é revertido.
+-- Execute somente em um projeto de teste com as migrações 001 a 006 aplicadas.
+-- O roteiro usa dados fictícios e termina com ROLLBACK.
 begin;
 do $$
 declare dono uuid;

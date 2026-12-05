@@ -261,6 +261,12 @@ async function loadTransactions(localTransactions = []) {
   cache(remoteSnapshot);
   return clone(remoteSnapshot);
 }
+async function refreshInstallmentTransactions() {
+  const rows = await loadTransactions();
+  const installments = rows.filter(t => t.installmentId);
+  const linkedIds = new Set(installments.map(t => t.remoteId));
+  return [...appState.data.transactions.filter(t => !t.installmentId && !linkedIds.has(t.remoteId)), ...installments];
+}
 async function createTransaction(tx) {
   if (!validTransaction(tx)) throw Error('Confira tipo, descrição, valor, data e categoria.');
   const originId = tx.originId || `tx_${crypto.randomUUID()}`;
@@ -792,9 +798,8 @@ function writeRecords(records) {
   }
 }
 
-function createBackup() {
-  return { ...appState.data, format: 'grana', version: 2,
-    extensions: Object.fromEntries(backupKeys.map(k => [k, userStorage.getItem(k)])) };
+async function createBackup() {
+  return persistence.rpc('grana_backup_financeiro', {});
 }
 
 function validateBackup(input) {
@@ -809,6 +814,11 @@ function validateBackup(input) {
   const day = x => Number.isInteger(x) && x >= 1 && x <= 31;
   const list = (x, check) => { if (!Array.isArray(x) || !x.every(v => obj(v) && check(v)) || new Set(x.map(v => v.id)).size !== x.length) fail(); };
   if (!obj(input)) fail();
+  if (input.version === 3) {
+    if (input.format !== 'grana' || !obj(input.tabelas) || !Array.isArray(input.tabelas.transacoes)) fail();
+    if (input.conta !== window.granaUserId) throw Error('Este arquivo pertence a outra conta.');
+    return input;
+  }
   if (input.version !== undefined && (input.version !== 2 || input.format !== 'grana')) fail();
   const d = { transactions: input.transactions, fixed: input.fixed ?? [], goals: input.goals ?? [] };
   list(d.transactions, t => (id(t.id) || /^legacy:[\w-]+:[\w-]+$/.test(String(t.id))) && ['receita','despesa'].includes(t.type) && num(t.amount) && str(t.desc) && str(t.cat) && date(t.date) && (t.fixedId === undefined || id(t.fixedId)) && (t.incomeFixedId === undefined || id(t.incomeFixedId)) && (t.goalId === undefined || id(t.goalId)) && (t.goalContributionMonth === undefined || month(t.goalContributionMonth)));
@@ -839,9 +849,41 @@ function validateBackup(input) {
   return { data: JSON.parse(JSON.stringify(d)), extensions: ext };
 }
 
-function restoreBackup(input) {
+async function restoreBackup(input) {
   const validated = validateBackup(input);
-  writeRecords({vertice_data: JSON.stringify(validated.data), ...validated.extensions});
+  if (validated.version === 3) {
+    const current = await createBackup();
+    const canonical = value => Array.isArray(value) ? value.map(canonical) :
+      value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k,canonical(value[k])])) : value;
+    if (JSON.stringify(canonical(current)) !== JSON.stringify(canonical(validated))) {
+      throw Error('O arquivo difere da conta atual. Use o roteiro RESTAURAR_COPIA_ISOLADA.sql para recuperar e conferir a cópia antes de conciliá-la.');
+    }
+    location.reload();
+    return;
+  }
+  const income = JSON.parse(validated.extensions.grana_receitas_fixas_v1 || '[]');
+  const priorities = JSON.parse(validated.extensions.grana_prioridades_v1 || '{}');
+  const references = [
+    ['transacoes', validated.data.transactions.map(t => t.remoteId)],
+    ['recorrencias', [...validated.data.fixed, ...income].map(f => f.remoteRecurrenceId)],
+    ['parcelas_cartao', validated.data.fixed.map(f => f.installmentId)],
+    ['metas', validated.data.goals.map(g => g.remoteGoalId)],
+    ['orcamentos', (priorities.budgets || []).filter(b => b.remoteBudget).map(b => b.id)]
+  ];
+  if (references.some(([, ids]) => ids.some(Boolean))) {
+    const current = await createBackup();
+    for (const [table, ids] of references) {
+      const existing = new Set(current.tabelas[table].map(row => row.id));
+      if (ids.some(id => id && !existing.has(id))) {
+        throw Error('O backup legado referencia registros remotos ausentes nesta conta. Preserve o arquivo e reconcilie em uma cópia isolada.');
+      }
+    }
+  }
+  // O modo de privacidade é uma escolha deste dispositivo e conta.
+  delete validated.extensions.grana_privacy_mode;
+  const before = Object.fromEntries(['vertice_data', ...backupKeys].map(k => [k,userStorage.getItem(k)]));
+  writeRecords({grana_backup_antes_restauracao: JSON.stringify(before), vertice_data: JSON.stringify(validated.data), ...validated.extensions,
+    grana_cartoes_importados: null, grana_cartoes_dispositivo: null});
   appState.data = validated.data;
   // Reinicializa os escopos das extensões com os registros restaurados.
   location.reload();
@@ -867,6 +909,12 @@ async function applyRecurringConfirmation(ruleId, month, checked) {
   } finally {
     pendingConfirmations.delete(key);
   }
+}
+
+async function refreshLinkedTransactions() {
+  const transactions = await loadTransactions();
+  linkRecurringTransactions(transactions, await loadRecurrences());
+  appState.data.transactions = transactions;
 }
 
 const titles = {
@@ -969,7 +1017,8 @@ async function removeTx(id) {
     return;
   }
   try {
-    if (t.recurrenceId) await applyRecurringConfirmation(t.recurrenceId, t.recurrenceCompetence, false);
+    if (t.installmentId) await persistence.rpc('grana_pagar_parcela', { alvo: t.installmentId, confirmar: false });
+    else if (t.recurrenceId) await applyRecurringConfirmation(t.recurrenceId, t.recurrenceCompetence, false);
     else await deleteTransaction(t);
   }
   catch (error) {
@@ -991,6 +1040,15 @@ async function markFixed(id, checked) {
   const f = appState.data.fixed.find(x => x.id === id);
   if (!f) return;
   f.paid = f.paid || {};
+  if (f.installmentId) {
+    try {
+      await persistence.rpc('grana_pagar_parcela', { alvo: f.installmentId, confirmar: checked });
+      appState.data.transactions = await refreshInstallmentTransactions();
+      f.paid = checked ? { [key]: true } : {};
+      save();
+    } catch (error) { render(); await askConfirm({ title: 'Confira o pagamento', message: error.message, single: true }); }
+    return;
+  }
   if (f.remoteRecurrenceId) {
     try {
       await applyRecurringConfirmation(f.remoteRecurrenceId, key, checked);
@@ -1040,6 +1098,13 @@ async function removeFixed(id) {
     danger: true
   });
   if (!okFx) return;
+  if (f0?.installmentId) {
+    try { await persistence.update('parcelas_cartao', f0.installmentId, { oculta: true }, 'id'); }
+    catch (error) { await askConfirm({title:'Falha ao excluir', message:error.message, single:true}); return; }
+    appState.data.fixed = appState.data.fixed.filter(item => item !== f0);
+    save();
+    return;
+  }
   if (f0?.remoteRecurrenceId) {
     try { await archiveRecurrence(f0); }
     catch (error) { await askConfirm({title:'Não foi possível excluir a despesa fixa',message:error.message,single:true}); return; }
@@ -1093,7 +1158,7 @@ function fillGoalContributionAmount() {
 async function saveGoalContribution(goal, month, amount) {
   const date = goal.contributionDates?.[month] || dueDate(month, new Date().getDate());
   Object.assign(goal, await saveContribution(goal, month, amount, date));
-  appState.data.transactions = await loadTransactions();
+  await refreshLinkedTransactions();
   save();
 }
 
@@ -1154,14 +1219,17 @@ async function removeGoal(id) {
     danger: true
   });
   if (okGl) {
-    try { await deleteGoal(g0); appState.data.transactions = await loadTransactions(); appState.data.goals = appState.data.goals.filter(g => g.id !== id); save(); }
+    try { await deleteGoal(g0); await refreshLinkedTransactions(); appState.data.goals = appState.data.goals.filter(g => g.id !== id); save(); }
     catch (error) { await askConfirm({ title:'Não foi possível excluir', message:error.message, single:true }); }
   }
 }
 
-function exportJSON() {
+async function exportJSON() {
+  let snapshot;
+  try { snapshot = await createBackup(); }
+  catch (error) { await askConfirm({title:'Falha ao exportar backup', message:error.message, single:true}); return; }
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(createBackup(), null, 1)], {
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 1)], {
     type: 'application/json'
   }));
   a.download = 'grana-backup-' + today() + '.json';
@@ -1224,7 +1292,7 @@ $('editTxForm').onsubmit = async e => {
   try {
     if (t.contributionId) {
       await editContributionTransaction(t, draft);
-      appState.data.transactions = await loadTransactions();
+      await refreshLinkedTransactions();
       appState.data.goals = await loadGoals();
     } else {
       const saved = await updateTransaction(draft);
@@ -1297,7 +1365,9 @@ $('fixedEditForm').onsubmit = async e => {
   const button = e.submitter || $('fixedEditForm').querySelector('button[type=submit]');
   if (button?.disabled) return;
   if (button) button.disabled = true;
-  try { fixed.amount = fixed.remoteRecurrenceId ? await editRecurrenceAmount(fixed, amount) : amount; }
+  try {
+    if (fixed.installmentId) await persistence.update('parcelas_cartao', fixed.installmentId, { valor_fixo: amount }, 'id');
+    fixed.amount = fixed.remoteRecurrenceId ? await editRecurrenceAmount(fixed, amount) : amount; }
   catch (error) { await askConfirm({title:'Não foi possível editar a despesa fixa',message:error.message,single:true}); return; }
   finally { if (button) button.disabled = false; }
   closeModal('fixedEditModal');
@@ -1357,17 +1427,18 @@ $('importFile').onchange = e => {
       validateBackup(d);
       if (await askConfirm({
         title: 'Importar backup',
-        message: 'Os dados atuais serão substituídos pelos do arquivo escolhido. Esta ação não pode ser desfeita.',
+        message: d.version === 3 ? 'Conferir o arquivo com os dados atuais desta conta?' :
+          'Importar dados legados para esta conta? Os registros remotos serão reconciliados pelas regras de cada módulo.',
         detail: f.name,
-        confirmText: 'Substituir dados',
+        confirmText: d.version === 3 ? 'Conferir' : 'Importar',
         danger: true
       })) {
-        restoreBackup(d);
+        await restoreBackup(d);
       }
     } catch (x) {
       askConfirm({
-        title: 'Backup inválido',
-        message: 'O arquivo escolhido não é um backup válido do GRANA.',
+        title: 'Não foi possível importar',
+        message: x.message,
         confirmText: 'Entendi',
         single: true
       });
@@ -2440,7 +2511,14 @@ async function initAuth(onReady) {
   const $ = id => document.getElementById(id);
   const db = window.granaDB;
   let user = null, profile = null, epoch = 0, activeId = null;
-  let completion = false;
+  let completion = false, reloading = false;
+  function reloadSession() {
+    if (reloading) return;
+    reloading = true;
+    gate();
+    delete window.granaUserId;
+    location.reload();
+  }
   for (const id of ['registerBirth', 'registerCpf']) {
     $(id).closest('.auth-field').hidden = true;
     $(id).required = false;
@@ -2492,7 +2570,7 @@ async function initAuth(onReady) {
   };
   const show = async session => {
     const ticket = ++epoch;
-    if (activeId && session?.user?.id !== activeId) { location.reload(); return; }
+    if (activeId && session?.user?.id !== activeId) { reloadSession(); return; }
     user = session?.user || null; gate();
     if (!user) return;
     if (recovering) { recoveryGate(); return; }
@@ -2613,10 +2691,10 @@ async function initAuth(onReady) {
     gate(); ++epoch;
     const {error}=await db.auth.signOut();
     if(error) { message('loginError',errorText(error)); return; }
-    location.reload();
+    reloadSession();
   };
   db.auth.onAuthStateChange((event,session) => {
-    if(event==='SIGNED_OUT' || (activeId && session?.user?.id!==activeId)) { gate(); location.reload(); }
+    if(event==='SIGNED_OUT' || (activeId && session?.user?.id!==activeId)) { reloadSession(); }
     if(event==='PASSWORD_RECOVERY') { recovering=true; user=session.user; setTimeout(recoveryGate,0); }
     if(event==='TOKEN_REFRESHED') user=session.user;
   });
@@ -2628,7 +2706,7 @@ async function initAuth(onReady) {
 // Fonte: js/features/cartoes-orcamentos.js
 
 /* GRANA PLUS — módulos complementares isolados do código original. */
-function initCartoesOrcamentos() {
+async function initCartoesOrcamentos() {
   'use strict';
 
   const KEY = 'grana_prioridades_v1';
@@ -2685,14 +2763,22 @@ function initCartoesOrcamentos() {
       budgets: Array.isArray(old.budgets) ? old.budgets : [],
       paidInvoices: Array.isArray(old.paidInvoices) ? old.paidInvoices : []
     };
-  } catch (_) {}
+  } catch (_) { throw Error("O registro local de cartões está ilegível. Preserve o backup antes de continuar."); }
   // Repara vínculos incompletos, inclusive compras salvas pela versão antiga.
-  let repaired = false;
-  state.purchases.forEach(p => {
+  const localFixed = appState.data.fixed.filter(item => item.cardPurchaseId !== undefined);
+  const localSnapshot = JSON.stringify({ state, fixed: localFixed });
+  let device = userStorage.getItem('grana_cartoes_dispositivo');
+  if (!device) {
+    device = crypto.randomUUID();
+    userStorage.setItem('grana_cartoes_dispositivo', device);
+  }
+  const imported = userStorage.getItem('grana_cartoes_importados') === device;
+  if (!imported && !userStorage.getItem('grana_cartoes_backup_v1')) userStorage.setItem('grana_cartoes_backup_v1', localSnapshot);
+  if (!imported) state.purchases.forEach(p => {
     const oldIds = Array.isArray(p.fixedIds) ? p.fixedIds : [];
     const ids = [];
     const card = state.cards.find(c => c.id === p.cardId);
-    if (!p.cardColor) { p.cardColor = cardColor(card || {}, state.cards.indexOf(card)); repaired = true; }
+    if (!p.cardColor) { p.cardColor = cardColor(card || {}, state.cards.indexOf(card)); }
     const parts = Math.max(1, Number(p.parts || 1));
     const partValue = Number(p.partValue ?? Math.floor(Number(p.amount) / parts * 100) / 100);
     for (let i = 0; i < parts; i++) {
@@ -2705,16 +2791,83 @@ function initCartoesOrcamentos() {
         fixed = { id: fixedId, name: `fatura do mês ${monthName(month)} - cartão ${card?.name || 'removido'}`,
           amount: Math.round((i === parts-1 ? Number(p.amount)-partValue*(parts-1) : partValue)*100)/100,
           cat: p.category || 'Outros', due: Number(card?.due || 10), start: month, paid, cardPurchaseId: p.id };
-        appState.data.fixed.push(fixed); repaired = true;
+        appState.data.fixed.push(fixed);
       }
       ids.push(fixed.id);
     }
-    if (JSON.stringify(ids) !== JSON.stringify(oldIds)) { p.fixedIds = ids; repaired = true; }
+    if (JSON.stringify(ids) !== JSON.stringify(oldIds)) { p.fixedIds = ids; }
   });
   function persist() {
     writeRecords({vertice_data: JSON.stringify(appState.data), [KEY]: JSON.stringify(state)});
   }
-  if (repaired) persist();
+  if (!imported) {
+    if (localFixed.some(f => !state.purchases.some(p => p.id === f.cardPurchaseId && p.fixedIds.includes(f.id)))) {
+      throw Error('Há parcelas sem compra correspondente. A cópia local foi preservada para revisão.');
+    }
+    const compras = state.purchases.map(p => ({ ...p, parcelas: p.fixedIds.map((id, i) => {
+      const fixed = appState.data.fixed.find(f => f.id === id && f.cardPurchaseId === p.id);
+      if (!fixed) throw Error('Vínculo de parcela inválido. O backup local foi preservado.');
+      const invoiceAmount = i === p.parts - 1 ? Math.round((p.amount - p.partValue * i) * 100) / 100 : p.partValue;
+      return { ...fixed, invoiceAmount };
+    }) }));
+    await persistence.rpc('grana_importar_cartoes', { dispositivo: device, cartoes: state.cards, compras, faturas: state.paidInvoices });
+    userStorage.setItem('grana_cartoes_importados', device);
+  }
+  async function refreshCredit() {
+    const snapshot = await persistence.rpc('grana_ler_credito', {});
+    const transactions = await refreshInstallmentTransactions();
+    state.paidInvoices = snapshot.paidInvoices;
+    state.cards = snapshot.cards.map(c => ({ id: c.app_id, name: c.nome, limit: Number(c.limite),
+      close: c.dia_fechamento, due: c.dia_vencimento, color: c.cor }));
+    const fixed = [];
+    state.purchases = snapshot.purchases.map(p => {
+      const parts = snapshot.installments.filter(i => i.compra_id === p.id);
+      for (const i of parts) {
+        const month = i.competencia.slice(0, 7);
+        if (!i.oculta) fixed.push({ id: i.app_id, installmentId: i.id, cardPurchaseId: p.app_id, name: i.nome,
+          cat: p.categoria_nome, due: i.dia, amount: Number(i.valor_fixo ?? i.valor), start: month, paid: i.paga ? { [month]: true } : {} });
+      }
+      return { id: p.app_id, cardId: snapshot.cards.find(c => c.id === p.cartao_id).app_id, desc: p.descricao,
+        amount: Number(p.valor_total), date: p.data_compra, parts: p.numero_parcelas, firstMonth: p.primeira_fatura.slice(0, 7),
+        category: p.categoria_nome, partValue: Number(parts[0].valor), fixedIds: parts.map(i => i.app_id), cardColor: p.cor };
+    });
+    appState.data.fixed = [...appState.data.fixed.filter(f => f.cardPurchaseId === undefined), ...fixed];
+    appState.data.transactions = transactions;
+    try { persist(); } catch (_) { /* A carga já foi confirmada pelo banco. */ }
+  }
+  const legacyBudgets = state.budgets.filter(b => !b.remoteBudget);
+  if (legacyBudgets.length) {
+    if (!userStorage.getItem('grana_orcamentos_backup_v1')) {
+      userStorage.setItem('grana_orcamentos_backup_v1', JSON.stringify(legacyBudgets));
+    }
+    await persistence.rpc('grana_importar_orcamentos', { registros: legacyBudgets });
+  }
+  async function refreshBudgets() {
+    const budgets = [];
+    for (let offset = 0; ; offset += 100) {
+      const page = await persistence.select('orcamentos', 'id,categoria_id,competencia,limite,versao,categorias(nome)',
+        q => q.eq('excluido', false).order('id').range(offset, offset + 99));
+      budgets.push(...page.map(b => ({
+        id: b.id, remoteBudget: true, categoryId: b.categoria_id, category: b.categorias.nome,
+        month: b.competencia.slice(0, 7), limit: Number(b.limite), version: b.versao
+      })));
+      if (page.length < 100) break;
+    }
+    state.budgets = budgets;
+  }
+  await refreshBudgets();
+  await refreshCredit();
+  async function submitCredit(form, operation) {
+    const button = form.querySelector('[type=submit]');
+    if (button.disabled) return false;
+    button.disabled = true;
+    try { await operation(); await refreshCredit(); return true; }
+    catch (error) {
+      await askConfirm({ title: 'Confira os dados antes de repetir', message: error.message, detail: 'Recarregue a página para conferir o estado salvo.', single: true });
+      location.reload();
+      return false;
+    } finally { button.disabled = false; }
+  }
   const save = () => {
     try { persist(); } catch (e) {
       askConfirm({title:'Não foi possível salvar', message:'Exporte um backup antes de fechar a página.', single:true});
@@ -2724,6 +2877,7 @@ function initCartoesOrcamentos() {
   function refreshCategories() {
     ['gpPurchaseCat','gpBudgetCat'].forEach(id => {
       const select = $p(id); if (!select) return;
+      if (select.disabled) return;
       const previous = select.value;
       select.innerHTML = window.granaExpenseCategories().map(c => '<option>' + escp(c) + '</option>').join('');
       if (window.granaExpenseCategories().includes(previous)) select.value = previous;
@@ -2749,7 +2903,7 @@ function initCartoesOrcamentos() {
           <div class="field"><label>Limite total (R$)</label><input id="gpCardLimit" type="number" min="0.01" step="0.01" required></div>
           <div class="field"><label>Dia de fechamento</label><input id="gpCardClose" type="hidden" value="20" required><button class="gp-day-trigger" type="button" data-day-input="gpCardClose"><span>Dia 20</span><span aria-hidden="true">▦</span></button></div>
           <div class="field"><label>Dia de vencimento</label><input id="gpCardDue" type="hidden" value="28" required><button class="gp-day-trigger" type="button" data-day-input="gpCardDue"><span>Dia 28</span><span aria-hidden="true">▦</span></button></div>
-        </div><div class="formactions"><button class="btn primary" id="gpCardSave">Salvar cartão</button><button class="btn" type="button" id="gpCardCancel">Cancelar</button></div></form>
+        </div><div class="formactions"><button type="submit" class="btn primary" id="gpCardSave">Salvar cartão</button><button class="btn" type="button" id="gpCardCancel">Cancelar</button></div></form>
       </div></div>
 
       <button type="button" class="gp-toggle" id="gpShowPurchase" style="margin-top:12px"><span><b>＋ Registrar compra no cartão</b><small>Informe a compra, categoria e quantidade de parcelas.</small></span><span>⌄</span></button>
@@ -2761,7 +2915,7 @@ function initCartoesOrcamentos() {
           <div class="field"><label>Quantidade de parcelas</label><div class="gp-stepper"><button type="button" data-parts-step="-1" aria-label="Diminuir parcelas">−</button><input id="gpPurchaseParts" type="number" min="1" max="48" value="1" required><button type="button" data-parts-step="1" aria-label="Aumentar parcelas">＋</button></div></div>
           <div class="field"><label>Data da compra</label><input id="gpPurchaseDate" type="hidden" data-picker="date" value="${today()}" required></div>
           <div class="field"><label>Categoria</label><select id="gpPurchaseCat">${categories.map(c => `<option>${c}</option>`).join('')}</select></div>
-        </div><div class="formactions"><button class="btn primary">Registrar compra</button><button class="btn" type="button" id="gpPurchaseCancel">Cancelar</button></div></form>
+        </div><div class="formactions"><button type="submit" class="btn primary">Registrar compra</button><button class="btn" type="button" id="gpPurchaseCancel">Cancelar</button></div></form>
         <div class="gp-note">Cada parcela será cadastrada automaticamente em Despesas fixas, no mês em que vencer.</div>
       </div></div>
 
@@ -2855,7 +3009,7 @@ function initCartoesOrcamentos() {
     const box = id === 'gpCardCancel' ? 'gpCardBox' : id === 'gpPurchaseCancel' ? 'gpPurchaseBox' : 'gpBudgetBox';
     $p(box).classList.remove('open');
   }));
-  $p('gpCardForm').addEventListener('submit', e => {
+  $p('gpCardForm').addEventListener('submit', async e => {
     e.preventDefault();
     const id = Number($p('gpCardId').value);
     const previous = state.cards.find(c => c.id === id);
@@ -2868,10 +3022,7 @@ function initCartoesOrcamentos() {
       color: $p('gpCardColor').value || (previous ? cardColor(previous, state.cards.indexOf(previous)) : nextCardColor())
     };
     if (!(card.limit > 0)) return;
-    if (id) {
-      const i = state.cards.findIndex(c => c.id === id);
-      if (i >= 0) state.cards[i] = card;
-    } else state.cards.push(card);
+    if (!await submitCredit(e.target, () => persistence.rpc('grana_gravar_cartao', { cartao: card, editar: !!id }))) return;
     e.target.reset();
     $p('gpCardId').value = '';
     $p('gpCardClose').value = 20;
@@ -2890,7 +3041,7 @@ function initCartoesOrcamentos() {
     input.value = next;
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  $p('gpPurchaseForm').addEventListener('submit', e => {
+  $p('gpPurchaseForm').addEventListener('submit', async e => {
     e.preventDefault();
     const cardId = Number($p('gpPurchaseCard').value);
     if (!state.cards.some(c => c.id === cardId)) {
@@ -2905,7 +3056,7 @@ function initCartoesOrcamentos() {
     const [y, mo, day] = date.split('-').map(Number);
     // Compras após o fechamento entram na fatura seguinte.
     const firstMonth = day > card.close ? addMonth(ym(date), 1) : ym(date);
-    const partValue = Math.floor(amount / parts * 100) / 100;
+    const partValue = Math.floor(Math.round(amount * 100) / parts) / 100;
     const purchase = {
       id: uidp(),
       cardId,
@@ -2919,12 +3070,12 @@ function initCartoesOrcamentos() {
       category: $p('gpPurchaseCat').value,
       fixedIds: []
     };
-    state.purchases.push(purchase);
+    const parcelas = [];
     // Uma despesa fixa vinculada para cada parcela, no mês de sua fatura.
     for (let i = 0; i < parts; i++) {
       const m = addMonth(firstMonth, i);
       const fixedId = uid();
-      appState.data.fixed.push({
+      parcelas.push({
         id: fixedId,
         name: `fatura do mês ${monthName(m)} - cartão ${card.name}`,
         amount: Math.round((i === parts - 1 ? amount - partValue * (parts - 1) : partValue) * 100) / 100,
@@ -2936,6 +3087,7 @@ function initCartoesOrcamentos() {
       });
       purchase.fixedIds.push(fixedId);
     }
+    if (!await submitCredit(e.target, () => persistence.rpc('grana_gravar_compra', { compra: purchase, parcelas }))) return;
     e.target.reset();
     $p('gpPurchaseDate').value = today();
     $p('gpPurchaseParts').value = 1;
@@ -2943,22 +3095,40 @@ function initCartoesOrcamentos() {
     if (typeof save === 'function') save();
     render();
   });
-  $p('gpBudgetForm').addEventListener('submit', e => {
+  let editingBudget = null;
+  const budgetName = b => categoryNameById(b.categoryId) || b.category;
+  function resetBudgetForm() {
+    editingBudget = null;
+    $p('gpBudgetForm').reset();
+    $p('gpBudgetCat').disabled = false;
+    refreshCategories();
+  }
+  $p('gpShowBudget').addEventListener('click', resetBudgetForm);
+  $p('gpBudgetCancel').addEventListener('click', resetBudgetForm);
+  async function changeBudget(categoryId, month, limit, budget) {
+    await persistence.rpc('grana_alterar_orcamento', { categoria: categoryId, mes: month + '-01',
+      valor: limit, versao_esperada: budget?.version ?? null });
+    await refreshBudgets();
+    try { persist(); } catch (_) { /* O limite já foi confirmado no banco. */ }
+    window.render(); render();
+  }
+  $p('gpBudgetForm').addEventListener('submit', async e => {
     e.preventDefault();
-    const category = $p('gpBudgetCat').value,
-      limit = Number($p('gpBudgetLimit').value),
-      month = selected();
-    if (!(limit > 0)) return;
-    const found = state.budgets.find(b => b.category === category && b.month === month);
-    if (found) found.limit = limit;else state.budgets.push({
-      id: uidp(),
-      category,
-      month,
-      limit
-    });
-    e.target.reset();
-    $p('gpBudgetBox').classList.remove('open');
-    save();
+    const button = e.submitter || $p('gpBudgetForm').querySelector('.primary');
+    if (button.disabled) return;
+    const categoryId = editingBudget?.categoryId || findCategory('despesa', $p('gpBudgetCat').value)?.id;
+    const limit = Number($p('gpBudgetLimit').value);
+    if (!(limit > 0) || !categoryId) return;
+    const month = editingBudget?.month || selected();
+    const budget = editingBudget || state.budgets.find(b => b.categoryId === categoryId && b.month === month);
+    button.disabled = true;
+    try {
+      await changeBudget(categoryId, month, limit, budget);
+      resetBudgetForm();
+      $p('gpBudgetBox').classList.remove('open');
+    } catch (error) {
+      await askConfirm({ title: 'Confira o orçamento', message: error.message, detail: 'Recarregue para conferir os dados salvos antes de repetir.', single: true });
+    } finally { button.disabled = false; }
   });
   function invoicesForMonth(month) {
     const rows = [];
@@ -2974,15 +3144,6 @@ function initCartoesOrcamentos() {
     });
     return rows;
   }
-  async function removePurchase(p) {
-    const ids = Array.isArray(p.fixedIds) ? p.fixedIds : [];
-    // Remove também os lançamentos gerados pelas parcelas, caso já tenham sido marcados como pagos.
-    const linkedTransactions = appState.data.transactions.filter(t => ids.includes(t.fixedId));
-    for (const transaction of linkedTransactions) await deleteTransaction(transaction);
-    appState.data.transactions = appState.data.transactions.filter(t => !ids.includes(t.fixedId));
-    appState.data.fixed = appState.data.fixed.filter(f => !ids.includes(f.id));
-    state.purchases = state.purchases.filter(x => x.id !== p.id);
-  }
   async function action(action, id) {
     const n = Number(id);
     if (action === 'delete-card') {
@@ -2996,7 +3157,10 @@ function initCartoesOrcamentos() {
         message: 'Deseja realmente excluir este cartão?',
         detail: card ? `${card.name} · Limite ${brl(card.limit)}` : '',
         confirmText: 'Excluir', danger: true
-      })) state.cards = state.cards.filter(c => c.id !== n);
+      })) {
+        await persistence.rpc('grana_excluir_credito', { alvo: n, compra: false });
+        await refreshCredit();
+      }
     } else if (action === 'edit-card') {
       const c = state.cards.find(x => x.id === n);
       if (!c) return;
@@ -3018,21 +3182,34 @@ function initCartoesOrcamentos() {
         detail: `${p.desc} · ${brl(p.amount)} · ${p.parts} parcela(s)`,
         confirmText: 'Excluir', danger: true
       })) {
-        try { await removePurchase(p); }
+        try { await persistence.rpc('grana_excluir_credito', { alvo: n, compra: true }); await refreshCredit(); }
         catch (error) { await askConfirm({ title: 'Não foi possível excluir', message: error.message, detail: 'A compra e as parcelas foram mantidas localmente.', single: true }); return; }
       }
-    } else if (action === 'invoice-toggle') {
-      const key = String(id);
-      state.paidInvoices = state.paidInvoices || [];
-      state.paidInvoices = state.paidInvoices.includes(key) ? state.paidInvoices.filter(x => x !== key) : [...state.paidInvoices, key];
-    } else if (action === 'delete-budget') {
-      state.budgets = state.budgets.filter(b => b.id !== n);
+    } else if (action === 'edit-budget' || action === 'delete-budget') {
+      const budget = state.budgets.find(b => b.id === id);
+      if (!budget) return;
+      if (action === 'delete-budget') {
+        if (await askConfirm({title: 'Excluir orçamento?', message: budgetName(budget) + ' · ' + budget.month, confirmText: 'Excluir', danger: true})) {
+          await changeBudget(budget.categoryId, budget.month, null, budget);
+        }
+      } else {
+        editingBudget = budget;
+        const select = $p('gpBudgetCat');
+        const name = budgetName(budget);
+        if (!Array.from(select.options).some(o => o.value === name)) select.add(new Option(name, name));
+        select.value = name;
+        select.disabled = true;
+        $p('gpBudgetLimit').value = budget.limit;
+        $p('gpBudgetBox').classList.add('open');
+        $p('gpBudgetLimit').focus();
+      }
+      return;
     }
     save();
   }
   page.addEventListener('click', e => {
     const b = e.target.closest('[data-gp-action]');
-    if (b) void action(b.dataset.gpAction, b.dataset.id);
+    if (b) void action(b.dataset.gpAction, b.dataset.id).catch(error => askConfirm({ title: 'Falha ao atualizar', message: error.message, single: true }));
   });
   function renderCards() {
     $p('gpPurchaseCard').innerHTML = state.cards.map(c => `<option value="${c.id}">${escp(c.name)}</option>`).join('') || '<option value="">Cadastre um cartão primeiro</option>';
@@ -3064,10 +3241,10 @@ function initCartoesOrcamentos() {
     if (all) $p('gpInvoices').innerHTML += '<h4 class="sectiontitle" style="margin-top:18px">Todas as compras</h4>' + all;
   }
   function spentForBudget(transactions, budget, month) {
-    const categoryId = findCategory('despesa', budget.category)?.id;
+    const categoryId = budget.categoryId;
     return transactions.filter(tx =>
       tx.type === 'despesa' && tx.date?.slice(0, 7) === month &&
-      (tx.categoryId && categoryId ? tx.categoryId === categoryId : tx.cat === budget.category)
+      (tx.categoryId && categoryId ? tx.categoryId === categoryId : (findCategory('despesa', tx.cat)?.id === categoryId || tx.cat === budget.category))
     ).reduce((sum, tx) => sum + Number(tx.amount || 0), 0);
   }
   function budgetAlertItems(month) {
@@ -3075,9 +3252,9 @@ function initCartoesOrcamentos() {
     return state.budgets.filter(b => b.month === month).flatMap(b => {
       const spent = spentForBudget(tx, b, month);
       const pct = b.limit ? spent / b.limit * 100 : 0;
-      if (pct >= 100) return [`<div class="alert">⚠ Orçamento de <b>${escp(b.category)}</b> atingido: ${brl(spent)} de ${brl(b.limit)}.</div>`];
-      if (pct >= 80) return [`<div class="alert warn">⚠ Orçamento de <b>${escp(b.category)}</b> em ${pct.toFixed(0)}%: ${brl(spent)} de ${brl(b.limit)}.</div>`];
-      if (pct >= 50) return [`<div class="alert info">◷ Orçamento de <b>${escp(b.category)}</b> em ${pct.toFixed(0)}%: ${brl(spent)} de ${brl(b.limit)}.</div>`];
+      if (pct >= 100) return [`<div class="alert">⚠ Orçamento de <b>${escp(budgetName(b))}</b> atingido: ${brl(spent)} de ${brl(b.limit)}.</div>`];
+      if (pct >= 80) return [`<div class="alert warn">⚠ Orçamento de <b>${escp(budgetName(b))}</b> em ${pct.toFixed(0)}%: ${brl(spent)} de ${brl(b.limit)}.</div>`];
+      if (pct >= 50) return [`<div class="alert info">◷ Orçamento de <b>${escp(budgetName(b))}</b> em ${pct.toFixed(0)}%: ${brl(spent)} de ${brl(b.limit)}.</div>`];
       return [];
     });
   }
@@ -3091,7 +3268,7 @@ function initCartoesOrcamentos() {
       const pct = b.limit ? spent / b.limit * 100 : 0;
       const status = pct >= 100 ? 'Limite atingido' : pct >= 80 ? 'Atenção: perto do limite' : pct >= 50 ? 'Metade do orçamento utilizado' : 'Dentro do planejado';
       const color = pct >= 100 ? 'var(--red)' : pct >= 80 ? 'var(--gold)' : 'linear-gradient(90deg,#9a6bff,#2ee6a0)';
-      return `<div class="gp-budget-card"><div class="gp-budget-head"><strong>${escp(b.category)}</strong><span class="gp-status ${pct >= 100 ? 'bad' : pct >= 50 ? 'warn' : 'ok'}">${pct.toFixed(0)}%</span></div><div class="gp-bar"><span style="width:${Math.min(100, pct)}%;background:${color}"></span></div><div style="display:flex;justify-content:space-between;gap:8px;font-size:11px"><span>Gasto: <b>${brl(spent)}</b></span><span>Limite: <b>${brl(b.limit)}</b></span></div><div class="gp-note">${pct >= 100 ? 'Você ultrapassou o limite em ' + brl(spent - b.limit) : 'Restam ' + brl(Math.max(0, b.limit - spent)) + ' neste mês.'} · ${status}</div><button class="btn" data-gp-action="delete-budget" data-id="${b.id}" style="margin-top:10px">Excluir orçamento</button></div>`;
+      return `<div class="gp-budget-card gp-budget-card-ready"><div class="gp-budget-head"><strong>${escp(budgetName(b))}</strong><span class="gp-status ${pct >= 100 ? 'bad' : pct >= 50 ? 'warn' : 'ok'}">${pct.toFixed(0)}%</span></div><div class="gp-bar"><span style="width:${Math.min(100, pct)}%;background:${color}"></span></div><div style="display:flex;justify-content:space-between;gap:8px;font-size:11px"><span>Gasto: <b>${brl(spent)}</b></span><span>Limite: <b>${brl(b.limit)}</b></span></div><div class="gp-note">${pct >= 100 ? 'Você ultrapassou o limite em ' + brl(spent - b.limit) : 'Restam ' + brl(Math.max(0, b.limit - spent)) + ' neste mês.'} · ${status}</div><button class="btn" data-gp-action="edit-budget" data-id="${b.id}">Editar orçamento</button><button class="btn" data-gp-action="delete-budget" data-id="${b.id}" style="margin-top:10px">Excluir orçamento</button></div>`;
     }).join('');
     $p('gpBudgetsList').innerHTML = cards || '<div class="empty">Você ainda não definiu orçamentos para este mês. Clique em “Definir orçamento” para começar.</div>';
   }
@@ -3103,8 +3280,14 @@ function initCartoesOrcamentos() {
     renderCards();
     renderBudgets();
   }
-  $p('monthFilter').addEventListener('change', render);
+  registerRenderHook(renderBudgets);
+  $p('monthFilter').addEventListener('change', () => {
+    resetBudgetForm();
+    $p('gpBudgetBox').classList.remove('open');
+    render();
+  });
   refreshCategories();
+  window.render();
   render();
 }
 
@@ -3281,75 +3464,6 @@ function initCalendarioPrivacidadeExcel() {
   $('expExcel').addEventListener('click', () => {
     closeModal('exportModal');
     downloadExcel();
-  });
-  // Budget edit/delete confirmation cards.
-  const budgetList = $('gpBudgetsList');
-  function budgetModal(title, body, buttons) {
-    const el = document.createElement('div');
-    el.className = 'gp-modal-backdrop';
-    el.innerHTML = `<div class="gp-modal-card" role="dialog" aria-modal="true"><h3 class="sectiontitle">${title}</h3>${body}<div class="formactions" style="margin-top:18px">${buttons}</div></div>`;
-    document.body.appendChild(el);
-    return el;
-  }
-  budgetList.addEventListener('click', e => {
-    const btn = e.target.closest('[data-gp-action="delete-budget"], [data-gp-action="edit-budget"]');
-    if (!btn) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    const id = Number(btn.dataset.id),
-      b = (window.__granaPriorities?.budgets || []).find(x => Number(x.id) === id);
-    // The module state is enclosed in its original closure; resolve it through the exposed storage record.
-    let state = {};
-    try {
-      state = JSON.parse(userStorage.getItem('grana_prioridades_v1') || '{}');
-    } catch (_) {}
-    const budget = (state.budgets || []).find(x => Number(x.id) === id);
-    if (!budget) return;
-    if (btn.dataset.gpAction === 'delete-budget') {
-      const modal = budgetModal('Excluir orçamento?', `<p class="sectiondesc">Deseja realmente excluir o orçamento de <b>${esc(budget.category)}</b>? Essa ação não pode ser desfeita.</p>`, `<button class="btn" type="button" data-cancel>Cancelar</button><button class="btn primary" type="button" data-confirm>Confirmar exclusão</button>`);
-      modal.querySelector('[data-cancel]').onclick = () => modal.remove();
-      modal.querySelector('[data-confirm]').onclick = () => {
-        state.budgets = state.budgets.filter(x => Number(x.id) !== id);
-        userStorage.setItem('grana_prioridades_v1', JSON.stringify(state));
-        modal.remove();
-        location.reload();
-      };
-    } else {
-      const modal = budgetModal('Editar orçamento', `<label class="field" style="display:block;margin-top:12px">Categoria<input id="budgetEditCat" value="${esc(budget.category)}" disabled></label><label class="field" style="display:block;margin-top:12px">Limite mensal (R$)<input id="budgetEditLimit" type="number" min="0.01" step="0.01" value="${Number(budget.limit)}"></label>`, `<button class="btn" type="button" data-cancel>Cancelar</button><button class="btn primary" type="button" data-confirm>Salvar alterações</button>`);
-      modal.querySelector('[data-cancel]').onclick = () => modal.remove();
-      modal.querySelector('[data-confirm]').onclick = () => {
-        const value = Number(modal.querySelector('#budgetEditLimit').value);
-        if (!(value > 0)) {
-          void askConfirm({ title: 'Limite inválido', message: 'Informe um limite maior que zero.', single: true });
-          return;
-        }
-        budget.limit = value;
-        state.budgets = state.budgets.map(x => Number(x.id) === id ? budget : x);
-        userStorage.setItem('grana_prioridades_v1', JSON.stringify(state));
-        modal.remove();
-        location.reload();
-      };
-    }
-  }, true);
-  // Rebuild budget action buttons with Editar + Excluir.
-  const observer = new MutationObserver(() => {
-    document.querySelectorAll('.gp-budget-card').forEach(card => {
-      const del = card.querySelector('[data-gp-action="delete-budget"]');
-      if (!del || card.querySelector('[data-gp-action="edit-budget"]')) return;
-      const edit = document.createElement('button');
-      edit.type = 'button';
-      edit.className = 'btn';
-      edit.textContent = 'Editar orçamento';
-      edit.dataset.gpAction = 'edit-budget';
-      edit.dataset.id = del.dataset.id;
-      del.textContent = 'Excluir orçamento';
-      del.insertAdjacentElement('beforebegin', edit);
-      card.classList.add('gp-budget-card-ready');
-    });
-  });
-  observer.observe(budgetList, {
-    childList: true,
-    subtree: true
   });
   // Refresh calendar when the selected month changes; it remains independently navigable.
   $('monthFilter')?.addEventListener('change', renderCalendar);
@@ -3718,6 +3832,7 @@ const recurrenceData = await loadRecurrences();
 linkRecurringTransactions(appState.data.transactions, recurrenceData);
 appState.data.goals = await loadGoals(appState.data.goals);
 appState.data.transactions = await loadTransactions();
+linkRecurringTransactions(appState.data.transactions, recurrenceData);
 appState.data.fixed = [...appState.data.fixed.filter(item => item.cardPurchaseId !== undefined), ...recurrenceData.fixed];
 if (recurrenceImport.imported && recurrenceImport.conflicts === 0) {
   try { userStorage.setItem('grana_recorrencias_importacao_v1', new Date().toISOString()); }
@@ -3733,7 +3848,7 @@ initRenderizacao();
 initCalculadoras();
 initInicializacao();
 
-initCartoesOrcamentos();
+await initCartoesOrcamentos();
 initCalendarioPrivacidadeExcel();
 initReceitasCategorias({ ...categoryImport, income: recurrenceData.income, recurrenceConflicts: recurrenceImport.conflicts });
 

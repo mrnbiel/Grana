@@ -2,7 +2,6 @@ import { userStorage } from '../core/armazenamento.js';
 import { appState } from '../core/estado.js';
 import { dim, fixedActive } from '../core/calculos.js';
 import { closeModal } from '../core/acoes.js';
-import { askConfirm } from '../core/dialogos.js';
 import { registerRenderHook } from '../core/renderizacao.js';
 
 /* GRANA — calendário, privacidade e exportação Excel */
@@ -174,75 +173,6 @@ function initCalendarioPrivacidadeExcel() {
   $('expExcel').addEventListener('click', () => {
     closeModal('exportModal');
     downloadExcel();
-  });
-  // Budget edit/delete confirmation cards.
-  const budgetList = $('gpBudgetsList');
-  function budgetModal(title, body, buttons) {
-    const el = document.createElement('div');
-    el.className = 'gp-modal-backdrop';
-    el.innerHTML = `<div class="gp-modal-card" role="dialog" aria-modal="true"><h3 class="sectiontitle">${title}</h3>${body}<div class="formactions" style="margin-top:18px">${buttons}</div></div>`;
-    document.body.appendChild(el);
-    return el;
-  }
-  budgetList.addEventListener('click', e => {
-    const btn = e.target.closest('[data-gp-action="delete-budget"], [data-gp-action="edit-budget"]');
-    if (!btn) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    const id = Number(btn.dataset.id),
-      b = (window.__granaPriorities?.budgets || []).find(x => Number(x.id) === id);
-    // The module state is enclosed in its original closure; resolve it through the exposed storage record.
-    let state = {};
-    try {
-      state = JSON.parse(userStorage.getItem('grana_prioridades_v1') || '{}');
-    } catch (_) {}
-    const budget = (state.budgets || []).find(x => Number(x.id) === id);
-    if (!budget) return;
-    if (btn.dataset.gpAction === 'delete-budget') {
-      const modal = budgetModal('Excluir orçamento?', `<p class="sectiondesc">Deseja realmente excluir o orçamento de <b>${esc(budget.category)}</b>? Essa ação não pode ser desfeita.</p>`, `<button class="btn" type="button" data-cancel>Cancelar</button><button class="btn primary" type="button" data-confirm>Confirmar exclusão</button>`);
-      modal.querySelector('[data-cancel]').onclick = () => modal.remove();
-      modal.querySelector('[data-confirm]').onclick = () => {
-        state.budgets = state.budgets.filter(x => Number(x.id) !== id);
-        userStorage.setItem('grana_prioridades_v1', JSON.stringify(state));
-        modal.remove();
-        location.reload();
-      };
-    } else {
-      const modal = budgetModal('Editar orçamento', `<label class="field" style="display:block;margin-top:12px">Categoria<input id="budgetEditCat" value="${esc(budget.category)}" disabled></label><label class="field" style="display:block;margin-top:12px">Limite mensal (R$)<input id="budgetEditLimit" type="number" min="0.01" step="0.01" value="${Number(budget.limit)}"></label>`, `<button class="btn" type="button" data-cancel>Cancelar</button><button class="btn primary" type="button" data-confirm>Salvar alterações</button>`);
-      modal.querySelector('[data-cancel]').onclick = () => modal.remove();
-      modal.querySelector('[data-confirm]').onclick = () => {
-        const value = Number(modal.querySelector('#budgetEditLimit').value);
-        if (!(value > 0)) {
-          void askConfirm({ title: 'Limite inválido', message: 'Informe um limite maior que zero.', single: true });
-          return;
-        }
-        budget.limit = value;
-        state.budgets = state.budgets.map(x => Number(x.id) === id ? budget : x);
-        userStorage.setItem('grana_prioridades_v1', JSON.stringify(state));
-        modal.remove();
-        location.reload();
-      };
-    }
-  }, true);
-  // Rebuild budget action buttons with Editar + Excluir.
-  const observer = new MutationObserver(() => {
-    document.querySelectorAll('.gp-budget-card').forEach(card => {
-      const del = card.querySelector('[data-gp-action="delete-budget"]');
-      if (!del || card.querySelector('[data-gp-action="edit-budget"]')) return;
-      const edit = document.createElement('button');
-      edit.type = 'button';
-      edit.className = 'btn';
-      edit.textContent = 'Editar orçamento';
-      edit.dataset.gpAction = 'edit-budget';
-      edit.dataset.id = del.dataset.id;
-      del.textContent = 'Excluir orçamento';
-      del.insertAdjacentElement('beforebegin', edit);
-      card.classList.add('gp-budget-card-ready');
-    });
-  });
-  observer.observe(budgetList, {
-    childList: true,
-    subtree: true
   });
   // Refresh calendar when the selected month changes; it remains independently navigable.
   $('monthFilter')?.addEventListener('change', renderCalendar);

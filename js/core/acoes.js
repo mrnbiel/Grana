@@ -1,11 +1,12 @@
+import { persistence } from './persistencia.js';
 import { $, appState, categories, esc, fmtDate, money, orderedCategories, save, selectedMonth, today } from './estado.js';
 import { render } from './renderizacao.js';
 import { createGoal, updateGoal, deleteGoal, saveContribution, editContributionTransaction, loadGoals } from './metas.js';
 import { askConfirm } from './dialogos.js';
 import { cents, dueDate, goalMonthly, goalPlan, uid, ymd } from './calculos.js';
 import { createBackup, restoreBackup, validateBackup } from './backup.js';
-import { createTransaction, deleteTransaction, updateTransaction, loadTransactions } from './transacoes.js';
-import { archiveRecurrence, createRecurrence, editRecurrenceAmount, persistRecurrenceConfirmation } from './recorrencias.js';
+import { createTransaction, deleteTransaction, updateTransaction, loadTransactions, refreshInstallmentTransactions } from './transacoes.js';
+import { archiveRecurrence, createRecurrence, editRecurrenceAmount, persistRecurrenceConfirmation, loadRecurrences, linkRecurringTransactions } from './recorrencias.js';
 
 const pendingConfirmations = new Set();
 async function applyRecurringConfirmation(ruleId, month, checked) {
@@ -19,6 +20,12 @@ async function applyRecurringConfirmation(ruleId, month, checked) {
   } finally {
     pendingConfirmations.delete(key);
   }
+}
+
+async function refreshLinkedTransactions() {
+  const transactions = await loadTransactions();
+  linkRecurringTransactions(transactions, await loadRecurrences());
+  appState.data.transactions = transactions;
 }
 
 const titles = {
@@ -121,7 +128,8 @@ async function removeTx(id) {
     return;
   }
   try {
-    if (t.recurrenceId) await applyRecurringConfirmation(t.recurrenceId, t.recurrenceCompetence, false);
+    if (t.installmentId) await persistence.rpc('grana_pagar_parcela', { alvo: t.installmentId, confirmar: false });
+    else if (t.recurrenceId) await applyRecurringConfirmation(t.recurrenceId, t.recurrenceCompetence, false);
     else await deleteTransaction(t);
   }
   catch (error) {
@@ -143,6 +151,15 @@ async function markFixed(id, checked) {
   const f = appState.data.fixed.find(x => x.id === id);
   if (!f) return;
   f.paid = f.paid || {};
+  if (f.installmentId) {
+    try {
+      await persistence.rpc('grana_pagar_parcela', { alvo: f.installmentId, confirmar: checked });
+      appState.data.transactions = await refreshInstallmentTransactions();
+      f.paid = checked ? { [key]: true } : {};
+      save();
+    } catch (error) { render(); await askConfirm({ title: 'Confira o pagamento', message: error.message, single: true }); }
+    return;
+  }
   if (f.remoteRecurrenceId) {
     try {
       await applyRecurringConfirmation(f.remoteRecurrenceId, key, checked);
@@ -192,6 +209,13 @@ async function removeFixed(id) {
     danger: true
   });
   if (!okFx) return;
+  if (f0?.installmentId) {
+    try { await persistence.update('parcelas_cartao', f0.installmentId, { oculta: true }, 'id'); }
+    catch (error) { await askConfirm({title:'Falha ao excluir', message:error.message, single:true}); return; }
+    appState.data.fixed = appState.data.fixed.filter(item => item !== f0);
+    save();
+    return;
+  }
   if (f0?.remoteRecurrenceId) {
     try { await archiveRecurrence(f0); }
     catch (error) { await askConfirm({title:'Não foi possível excluir a despesa fixa',message:error.message,single:true}); return; }
@@ -245,7 +269,7 @@ function fillGoalContributionAmount() {
 async function saveGoalContribution(goal, month, amount) {
   const date = goal.contributionDates?.[month] || dueDate(month, new Date().getDate());
   Object.assign(goal, await saveContribution(goal, month, amount, date));
-  appState.data.transactions = await loadTransactions();
+  await refreshLinkedTransactions();
   save();
 }
 
@@ -306,14 +330,17 @@ async function removeGoal(id) {
     danger: true
   });
   if (okGl) {
-    try { await deleteGoal(g0); appState.data.transactions = await loadTransactions(); appState.data.goals = appState.data.goals.filter(g => g.id !== id); save(); }
+    try { await deleteGoal(g0); await refreshLinkedTransactions(); appState.data.goals = appState.data.goals.filter(g => g.id !== id); save(); }
     catch (error) { await askConfirm({ title:'Não foi possível excluir', message:error.message, single:true }); }
   }
 }
 
-function exportJSON() {
+async function exportJSON() {
+  let snapshot;
+  try { snapshot = await createBackup(); }
+  catch (error) { await askConfirm({title:'Falha ao exportar backup', message:error.message, single:true}); return; }
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(createBackup(), null, 1)], {
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 1)], {
     type: 'application/json'
   }));
   a.download = 'grana-backup-' + today() + '.json';
@@ -376,7 +403,7 @@ $('editTxForm').onsubmit = async e => {
   try {
     if (t.contributionId) {
       await editContributionTransaction(t, draft);
-      appState.data.transactions = await loadTransactions();
+      await refreshLinkedTransactions();
       appState.data.goals = await loadGoals();
     } else {
       const saved = await updateTransaction(draft);
@@ -449,7 +476,9 @@ $('fixedEditForm').onsubmit = async e => {
   const button = e.submitter || $('fixedEditForm').querySelector('button[type=submit]');
   if (button?.disabled) return;
   if (button) button.disabled = true;
-  try { fixed.amount = fixed.remoteRecurrenceId ? await editRecurrenceAmount(fixed, amount) : amount; }
+  try {
+    if (fixed.installmentId) await persistence.update('parcelas_cartao', fixed.installmentId, { valor_fixo: amount }, 'id');
+    fixed.amount = fixed.remoteRecurrenceId ? await editRecurrenceAmount(fixed, amount) : amount; }
   catch (error) { await askConfirm({title:'Não foi possível editar a despesa fixa',message:error.message,single:true}); return; }
   finally { if (button) button.disabled = false; }
   closeModal('fixedEditModal');
@@ -509,17 +538,18 @@ $('importFile').onchange = e => {
       validateBackup(d);
       if (await askConfirm({
         title: 'Importar backup',
-        message: 'Os dados atuais serão substituídos pelos do arquivo escolhido. Esta ação não pode ser desfeita.',
+        message: d.version === 3 ? 'Conferir o arquivo com os dados atuais desta conta?' :
+          'Importar dados legados para esta conta? Os registros remotos serão reconciliados pelas regras de cada módulo.',
         detail: f.name,
-        confirmText: 'Substituir dados',
+        confirmText: d.version === 3 ? 'Conferir' : 'Importar',
         danger: true
       })) {
-        restoreBackup(d);
+        await restoreBackup(d);
       }
     } catch (x) {
       askConfirm({
-        title: 'Backup inválido',
-        message: 'O arquivo escolhido não é um backup válido do GRANA.',
+        title: 'Não foi possível importar',
+        message: x.message,
         confirmText: 'Entendi',
         single: true
       });

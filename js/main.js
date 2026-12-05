@@ -41,6 +41,7 @@ const recurrenceData = await loadRecurrences();
 linkRecurringTransactions(appState.data.transactions, recurrenceData);
 appState.data.goals = await loadGoals(appState.data.goals);
 appState.data.transactions = await loadTransactions();
+linkRecurringTransactions(appState.data.transactions, recurrenceData);
 appState.data.fixed = [...appState.data.fixed.filter(item => item.cardPurchaseId !== undefined), ...recurrenceData.fixed];
 if (recurrenceImport.imported && recurrenceImport.conflicts === 0) {
   try { userStorage.setItem('grana_recorrencias_importacao_v1', new Date().toISOString()); }
@@ -56,7 +57,7 @@ initRenderizacao();
 initCalculadoras();
 initInicializacao();
 
-initCartoesOrcamentos();
+await initCartoesOrcamentos();
 initCalendarioPrivacidadeExcel();
 initReceitasCategorias({ ...categoryImport, income: recurrenceData.income, recurrenceConflicts: recurrenceImport.conflicts });
 
