@@ -405,3 +405,11 @@ body.auth-required { overflow: hidden; }
 .auth-gate { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; }
 .auth-shell { flex: 0 0 auto; margin-block: auto; }
 .auth-gate { scrollbar-width: thin; scrollbar-color: #45434b #0b0813; }
+
+/* Contas cadastradas: visível somente após a confirmação de permissão. */
+#adminNav[hidden] { display: none; }
+.admin-accounts-wrap { overflow-x: auto; }
+.admin-accounts-table { min-width: 360px; }
+.admin-accounts-table td:first-child { overflow-wrap: anywhere; }
+.admin-accounts-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
+.admin-accounts-actions .btn:disabled { opacity: .5; cursor: default; }

@@ -89,6 +89,7 @@
 
         <div class="navlabel">FERRAMENTAS</div>
         <button data-page="juros"><span class="ico">%</span><span>Juros compostos</span></button>
+        <button data-page="admin" id="adminNav" type="button" aria-label="Administração" title="Administração" hidden><span class="ico" aria-hidden="true">⚙</span><span>Administração</span></button>
       </nav>
     </aside>
     <button class="sidebar-toggle" id="sidebarToggle" type="button" aria-label="Recolher menu" aria-expanded="true" title="Recolher menu">‹</button>
@@ -551,6 +552,25 @@
             <div class="legend" id="sgLegend"></div>
           </div>
         </div>
+      </section>
+
+      <section class="page" id="admin" aria-label="Administração">
+        <article class="card">
+          <h2 class="sectiontitle">Contas cadastradas</h2>
+          <p class="sectiondesc">Consulte os e-mails de cadastro, as datas e a confirmação. Esta tela não mostra dados financeiros nem altera contas.</p>
+          <div class="admin-accounts-actions" role="group" aria-label="Controles da lista de contas">
+            <button class="btn" type="button" id="adminAccountsRefresh">Atualizar</button>
+            <button class="btn" type="button" id="adminAccountsPrev" disabled>Anterior</button>
+            <button class="btn" type="button" id="adminAccountsNext" disabled>Próxima</button>
+          </div>
+          <p id="adminAccountsStatus" class="muted" role="status" aria-live="polite"></p>
+          <div class="admin-accounts-wrap">
+            <table class="table admin-accounts-table" aria-label="Contas cadastradas">
+              <thead><tr><th scope="col">E-mail</th><th scope="col">Cadastro</th><th scope="col">Confirmação</th></tr></thead>
+              <tbody id="adminAccountsRows"></tbody>
+            </table>
+          </div>
+        </article>
       </section>
 
       <!-- ===============================================================

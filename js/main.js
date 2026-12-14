@@ -11,6 +11,7 @@ import { initCalculadoras } from './core/calculadoras.js';
 import { initInicializacao } from './core/inicializacao.js';
 import { initAuth } from './core/auth.js';
 import { initCartoesOrcamentos } from './features/cartoes-orcamentos.js';
+import { initAdminContas } from './features/admin-contas.js';
 import { initCalendarioPrivacidadeExcel } from './features/calendario-privacidade-excel.js';
 import { initReceitasCategorias } from './features/receitas-categorias.js';
 import { appState, cacheState, defaultCategories, monthNow } from './core/estado.js';
@@ -50,6 +51,7 @@ if (recurrenceImport.imported && recurrenceImport.conflicts === 0) {
 cacheState();
 initBackup();
 initAcoes();
+void initAdminContas();
 initDialogos();
 initPdf();
 initGraficos();
