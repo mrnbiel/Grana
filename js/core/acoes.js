@@ -36,7 +36,7 @@ const titles = {
   alertas: 'Avisos e orçamento',
   metas: 'Planejamento de metas',
   juros: 'Juros compostos',
-  admin: 'Administração'
+  planejar: 'Planejar', mais: 'Mais', arquivos: 'Arquivos', admin: 'Administração'
 };
 
 function showPage(p) {
@@ -68,12 +68,17 @@ function fillFilterCats() {
   $('filterCat').value = list.includes(previous) ? previous : 'todas';
 }
 
+const mobileDialogOpener = new Map();
 function openModal(id) {
+  if (matchMedia("(max-width: 700px)").matches) mobileDialogOpener.set(id, document.activeElement);
   $(id).hidden = false;
 }
 
 function closeModal(id) {
   $(id).hidden = true;
+  const opener = mobileDialogOpener.get(id);
+  mobileDialogOpener.delete(id);
+  if (opener?.isConnected) opener.focus({preventScroll:true});
 }
 
 function fillEditCats(selected) {
@@ -386,6 +391,7 @@ $('txForm').onsubmit = async e => {
     pendingCreation = undefined;
     appState.data.transactions.push(saved);
     e.target.reset(); $('txDate').value = today(); fillCats(); save();
+    e.target.dispatchEvent(new Event('grana-saved'));
   } catch (error) {
     await askConfirm({ title: 'Não foi possível salvar', message: error.message, detail: 'Os dados digitados foram preservados para uma nova tentativa.', single: true });
   } finally { if (button) button.disabled = false; }

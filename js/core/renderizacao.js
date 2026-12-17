@@ -208,6 +208,7 @@ function renderGoals() {
       <div class="progress"><span style="width:${pct}%"></span></div>
       <div class="goalhead"><small>${money(g.saved)} de ${money(g.target)}</small><small>${status}</small></div>
       <div class="sub" style="margin-top:6px">Prazo: ${fmtDate(g.deadline)}${restante}</div>
+      <button class="mobile-only btn primary mobile-cta" type="button" onclick="openGoalContribution(${esc(JSON.stringify(g.id))})" ${gm.remaining <= 0 ? 'disabled' : ''}>Adicionar aporte</button>
       <div class="goalactions">
         <button class="btn" onclick="openEditGoal(${esc(JSON.stringify(g.id))})">✎ Editar meta</button>
         <button class="btn" onclick="removeGoal(${esc(JSON.stringify(g.id))})">Excluir</button>

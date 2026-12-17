@@ -1,3 +1,4 @@
+import { initMobile } from './features/mobile.js';
 import { installCompatibility } from './compatibilidade.js';
 import { initCalculos } from './core/calculos.js';
 import { initEstado } from './core/estado.js';
@@ -61,6 +62,7 @@ initInicializacao();
 
 await initCartoesOrcamentos();
 initCalendarioPrivacidadeExcel();
+initMobile();
 initReceitasCategorias({ ...categoryImport, income: recurrenceData.income, recurrenceConflicts: recurrenceImport.conflicts });
 
 });

@@ -44,11 +44,11 @@ async function main() {
   let admin,server,browser;
   try {
     await pg.initialise(); await pg.start(); admin=pg.getPgClient('postgres','127.0.0.1'); await admin.connect();
-    await admin.query("create role anon; create role authenticated; create role authenticator login password '"+stamp+"'; grant anon,authenticated to authenticator; create schema auth; create role lab_auth login password '"+stamp+"'; alter schema auth owner to lab_auth; alter role lab_auth set search_path=auth,public; grant usage on schema auth to authenticated,anon; create extension if not exists pgcrypto");
+    await admin.query("create role service_role; create role anon; create role authenticated; create role authenticator login password '"+stamp+"'; grant anon,authenticated to authenticator; create schema auth; create role lab_auth login password '"+stamp+"'; alter schema auth owner to lab_auth; alter role lab_auth set search_path=auth,public; grant usage on schema auth to authenticated,anon; create extension if not exists pgcrypto");
     const conn=user=>'postgres://'+user+':'+stamp+'@127.0.0.1:18993/postgres?sslmode=disable';
     fs.symlinkSync(path.join(lab,'auth-migrations'),path.join(temp,'migrations'));
     const authEnv={GOTRUE_DB_DRIVER:'postgres',GOTRUE_DB_DATABASE_URL:conn('lab_auth'),GOTRUE_DB_NAMESPACE:'auth',
-      GOTRUE_DB_MIGRATIONS_PATH:path.join(lab,'auth-migrations'),GOTRUE_JWT_SECRET:stamp,GOTRUE_JWT_AUD:'authenticated',GOTRUE_JWT_DEFAULT_GROUP_NAME:'authenticated',
+      GOTRUE_DB_MIGRATIONS_PATH:path.join(lab,'auth-migrations'),GOTRUE_JWT_SECRET:stamp,GOTRUE_JWT_EXP:'120',GOTRUE_JWT_AUD:'authenticated',GOTRUE_JWT_DEFAULT_GROUP_NAME:'authenticated',
       GOTRUE_API_HOST:'127.0.0.1',GOTRUE_API_PORT:'18991',GOTRUE_SITE_URL:site,API_EXTERNAL_URL:site+'/auth/v1',
       GOTRUE_EXTERNAL_EMAIL_ENABLED:'true',GOTRUE_MAILER_AUTOCONFIRM:'true',GOTRUE_RATE_LIMIT_EMAIL_SENT:'100'};
     const migration=service('auth',['migrate'],authEnv,temp);
@@ -83,7 +83,7 @@ async function main() {
       if(url.pathname==='/js/supabase-config.js'){res.setHeader('Content-Type','text/javascript');res.end('window.granaDB=supabase.createClient(location.origin,'+JSON.stringify(anon)+');');return;}
       let body,type;
       if(url.pathname==='/'){body=fs.readFileSync('index.html','utf8').replace('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2','/sdk.js');type='text/html';}
-      else if(url.pathname==='/sdk.js'){body=fs.readFileSync(path.join(lab,'node_modules/@supabase/supabase-js/dist/umd/supabase.js'));type='text/javascript';}
+      else if(url.pathname==='/sdk.js'){body=fs.readFileSync(process.env.GRANA_SDK || path.join(lab,'node_modules/@supabase/supabase-js/dist/umd/supabase.js'));type='text/javascript';}
       else if(url.pathname==='/js/app.js'||/^\/css\/[\w-]+\.css$/.test(url.pathname)){body=fs.readFileSync(path.join(root,url.pathname));type=url.pathname.endsWith('js')?'text/javascript':'text/css';}
       else {res.writeHead(404);res.end();return;}
       res.setHeader('Content-Type',type);res.end(body);
@@ -112,6 +112,7 @@ async function main() {
       await visible(page,()=>document.querySelector('#authGate').hidden);
     }
     await signup(one,'contaa','52998224725');
+    await require('./teste-mobile.cjs')(one);
     await two.goto(site);
     await fields(two,{loginEmail:'contaa@example.test',loginPassword:stamp},'loginForm');
     await visible(two,()=>document.querySelector('#authGate').hidden);
@@ -153,6 +154,30 @@ async function main() {
     assert.notEqual(b.conta,snapshot.conta);assert.equal(b.tabelas.transacoes.length,0);
     assert.equal(await two.evaluate(()=>document.querySelector('main').textContent.includes('Despesa fictícia sincronizada')),false);
     assert.equal(await two.evaluate(async a=>(await window.granaDB.rpc('grana_backup_financeiro',{conta:a})).error!=null,snapshot.conta),true);
+    await require('./teste-mobile.cjs').testarModulos(two);
+    // Invalida somente a renovação da conta B no cluster descartável.
+    const lifetime = await two.evaluate(async () => {
+      const auth = window.granaDB.auth;
+      await auth.stopAutoRefresh();
+      const {data} = await auth.getSession();
+      auth.onAuthStateChange(event => { if (event === 'SIGNED_OUT') sessionStorage.setItem('qa-signed-out','1'); });
+      return data.session.expires_at * 1000 - Date.now();
+    });
+    assert.ok(lifetime > 0 && lifetime <= 121000);
+    const revoked = await admin.query('delete from auth.refresh_tokens where user_id::text=$1',[b.conta]);
+    assert.ok(revoked.rowCount > 0);
+    const rejected = await two.evaluate(async () => (await window.granaDB.auth.refreshSession()).error?.code);
+    assert.equal(rejected,'refresh_token_not_found');
+    assert.ok(await two.evaluate(()=>Boolean(window.granaUserId)));
+    console.log('OK renovação proativa recusada com acesso ainda válido. Aguardando expiração real do JWT local.');
+    await new Promise(resolve=>setTimeout(resolve,lifetime+1500));
+    await two.evaluate(()=>{void window.granaDB.auth.refreshSession()});
+    await visible(two,()=>!document.querySelector('#authGate').hidden && !window.granaUserId);
+    assert.equal(await two.evaluate(()=>sessionStorage.getItem('qa-signed-out')),'1');
+    assert.ok(await two.locator('.mobile-tabs').isHidden());
+    await fields(two,{loginEmail:'contab@example.test',loginPassword:stamp},'loginForm');
+    await visible(two,()=>document.querySelector('#authGate').hidden);
+    console.log('OK sessão local: renovação revogada, retorno à tela protegida e novo login.');
     console.log('OK Supabase Auth + PostgREST + PostgreSQL: cadastro, perfil, login em dois contextos Chromium, leitura após recarga, logout, segunda conta, bloqueio entre contas.');
   } finally {
     if(browser) await browser.close();

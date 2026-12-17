@@ -1,0 +1,46 @@
+.mobile-only,.mobile-hub:not(.active),#mobileBack[hidden] {display:none}
+@media(max-width:700px){
+  .sidebar,.sidebar-toggle,.topactions>.primary,.topactions>#profileBtn,.main>.dock{display:none}
+  .main,body.sidebar-collapsed .main{margin:0;width:100%;min-width:0;padding:0 max(12px,env(safe-area-inset-right)) calc(92px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+  .mobile-head{display:flex;align-items:center;gap:6px;padding:calc(10px + env(safe-area-inset-top)) 0 10px;border-bottom:1px solid var(--line);margin-bottom:16px}
+  .mobile-brand{margin-right:auto}.mobile-head .brand{padding:0;justify-content:start;gap:8px}.mobile-head .brand strong,.mobile-head .brand small,.mobile-head .brand>div:last-child{display:block}
+  .mobile-head button{width:48px;height:48px;display:grid;place-items:center;padding:0}.mobile-head #privacyIcon{display:grid;place-items:center}
+  .topbar{flex-direction:row;align-items:center;gap:6px}.topactions{width:auto;max-width:50%;margin-left:auto}.topactions>*{max-width:100%}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stats .card{min-width:0}.stats .value{font-size:clamp(16px,4.8vw,22px);overflow-wrap:anywhere}
+  .mobile-cta{display:block;width:100%;margin:12px 0;min-height:48px}
+  .mobile-tabs{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;bottom:0;left:0;right:0;z-index:7;background:#100d19;border-top:1px solid var(--line);padding:4px max(8px,env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left))}
+  .mobile-tabs button{display:grid;place-content:center;gap:3px;min-height:52px;border:0;border-radius:10px;background:transparent;color:var(--muted);font:inherit;font-size:12px}.mobile-tabs button span{font-size:18px}.mobile-tabs [aria-current]{background:#9a6bff20;color:#d4c3ff}
+  #mobileBack,.mobile-hub.active,.mobile-shortcuts{display:flex;gap:8px}.mobile-hub.active{flex-direction:column}.mobile-hub button{text-align:left;min-height:48px}.mobile-shortcuts{margin:0 0 12px}.mobile-shortcuts button{flex:1;min-width:0;padding:8px 3px;min-height:48px}
+  #mobileBack{align-self:flex-start;margin-bottom:10px}
+  .main:has(#mais.active) .profile-menu{position:fixed;top:12vh;right:12px;max-height:76dvh;max-width:calc(100vw - 24px);overflow:auto;z-index:9}
+  .main input,.main select,.main textarea{scroll-margin-bottom:90px}.main button:focus-visible{outline:2px solid var(--purple);outline-offset:2px}
+}
+
+@media(max-width:700px){
+  .modal-overlay{overflow-y:auto;padding-block:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-bottom))}
+  .modal-overlay .modal{max-height:calc(100dvh - 32px);overflow-y:auto}
+  .mobile-shortcuts button,.mobile-tabs button{touch-action:manipulation}
+}
+@media(max-width:700px){
+  #lancamentos:not(.entry-open) .card:has(#txForm),#lancamentos.entry-open>.mobile-cta,#lancamentos.entry-open>.mobile-search,#lancamentos.entry-open .card:has(#txTable){display:none}
+  .mobile-search{display:grid;gap:6px;margin:12px 0;font-size:13px;color:var(--muted)}
+  .mobile-search input{width:100%;min-height:48px}
+  .mobile-menu.active{gap:0}.mobile-menu>button{display:grid;grid-template-columns:32px 1fr auto;gap:10px;align-items:center;min-height:62px;background:transparent;color:var(--text);border:0;border-bottom:1px solid var(--line);font:inherit;text-align:left}
+  .mobile-menu>button[hidden]{display:none}.mobile-menu>button>span:first-child{color:var(--purple);font-size:20px;text-align:center}
+  .mobile-menu small{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+  #prioridades>.sectiondesc,#prioridades>#gpSummary{display:none}
+  #gp-cards.active{display:flex;flex-direction:column}#gp-cards>.card:has(#gpCardsList){order:-2}#gp-cards>.card:has(#gpInvoices){order:-1}
+  #metas .grid:has(#goalForm)>.card:has(#goalsList){order:-1}
+}
+
+@media(max-width:700px){
+  .mobile-search input{padding:0 12px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);color:var(--text);font:inherit}
+  #lancamentos .filters{gap:6px}
+  #lancamentos .filters .field{flex:1 1 100px;min-width:0}
+  #lancamentos .filters select{max-width:100%}
+}
+
+@media(max-width:430px){
+  #lancamentos .filters .field{flex-basis:100%}
+  #lancamentos .filters select{width:100%}
+}

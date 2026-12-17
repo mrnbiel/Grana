@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>GRANA — Gestão Financeira</title>
   <!-- Ícone da aba do navegador -->
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 48 48%27%3E%3Crect width=%2748%27 height=%2748%27 rx=%2712%27 fill=%27%230b0813%27/%3E%3Ccircle cx=%2724%27 cy=%2716%27 r=%278%27 fill=%27none%27 stroke=%27%239a6bff%27 stroke-width=%273%27/%3E%3Cpath d=%27M8 30h8l14 2 12-6M8 40h14l20-12%27 fill=%27none%27 stroke=%27%239a6bff%27 stroke-width=%273%27 stroke-linecap=%27round%27/%3E%3C/svg%3E">
@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="css/cartoes-orcamentos.css">
   <link rel="stylesheet" href="css/calendario-privacidade-excel.css">
   <link rel="stylesheet" href="css/receitas-categorias.css">
+  <link rel="stylesheet" href="css/mobile.css">
 </head>
 <body class="auth-required">
   <section class="auth-gate" id="authGate" aria-labelledby="authTitle">
@@ -100,6 +101,8 @@
     <main class="main">
 
       <!-- Topo: título da página, mês, backup e novo lançamento -->
+      <div class="mobile-only mobile-head"><div class="mobile-brand"></div><div id="mobilePrivacy"></div>
+        <button class="btn" type="button" aria-label="Abrir avisos" data-mobile="alertas">⚠</button></div>
       <header class="topbar">
         <div>
           <div class="eyebrow">PAINEL FINANCEIRO</div>
@@ -136,9 +139,26 @@
       <!-- ===========================================================
            PÁGINA: INICIAL — resumo do saldo, receitas e despesas
            =========================================================== -->
+      <button type="button" class="mobile-only btn" id="mobileBack" hidden>‹ Voltar</button>
+      <section class="page mobile-hub" id="planejar">
+        <button class="btn" type="button" data-mobile="metas">Metas</button>
+        <button class="btn" type="button" data-mobile="budgets">Orçamentos</button>
+      </section>
+      <section class="page mobile-hub mobile-menu" id="mais">
+        <button type="button" data-mobile="graficos"><span aria-hidden="true">▥</span><span>Gráficos<small>Seu mês em números</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" data-mobile="categories"><span aria-hidden="true">▤</span><span>Categorias<small>Organize receitas e despesas</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" data-mobile="juros"><span aria-hidden="true">%</span><span>Juros compostos<small>Simule um objetivo</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" data-mobile="arquivos"><span aria-hidden="true">⇅</span><span>Arquivos<small>Relatórios e importação</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" data-mobile="profile"><span aria-hidden="true">◎</span><span>Perfil<small>Conta e privacidade</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" hidden data-mobile="admin"><span aria-hidden="true">⚙</span><span>Administração<small>Consulta de cadastros</small></span><span aria-hidden="true">›</span></button>
+      </section>
+      <section class="page mobile-hub mobile-menu" id="arquivos">
+        <button type="button" data-mobile="export"><span aria-hidden="true">↓</span><span>Exportar<small>JSON, Excel ou PDF</small></span><span aria-hidden="true">›</span></button>
+        <button type="button" data-mobile="import"><span aria-hidden="true">↑</span><span>Importar<small>Restaurar um backup JSON</small></span><span aria-hidden="true">›</span></button>
+      </section>
       <section class="page active" id="inicio">
         <!-- Cards de resumo (preenchidos por renderStats) -->
-        <div class="grid stats" id="stats"></div>
+        <div class="grid stats" id="stats"></div><button class="mobile-only btn primary mobile-cta" type="button" data-mobile="new">＋ Novo lançamento</button>
 
         <div class="grid lower">
           <!-- Últimos lançamentos -->
@@ -174,7 +194,12 @@
       <!-- ===========================================================
            PÁGINA: LANÇAMENTOS — entradas e saídas
            =========================================================== -->
-      <section class="page" id="lancamentos">
+      <section class="page" id="lancamentos"><div class="mobile-only mobile-shortcuts">
+        <button class="btn" type="button" data-mobile="cards">Cartões</button>
+        <button class="btn" type="button" data-mobile="fixos">Fixas</button>
+        <button class="btn" type="button" data-mobile="calendario">Calendário</button></div>
+        <button type="button" class="mobile-only btn primary mobile-cta" data-mobile="new">＋ Novo lançamento</button>
+        <label class="mobile-only mobile-search">Buscar movimento<input id="mobileSearch" type="search" placeholder="Descrição ou categoria"></label>
         <div class="grid two">
 
           <!-- Formulário de novo lançamento -->
@@ -587,6 +612,12 @@
         </button>
         <input type="file" id="importFile" accept=".json" hidden>
       </div>
+    <nav class="mobile-only mobile-tabs" aria-label="Navegação principal">
+        <button type="button" data-tab="inicio"><span aria-hidden="true">◈</span>Início</button>
+        <button type="button" data-tab="lancamentos"><span aria-hidden="true">⇄</span>Movimentos</button>
+        <button type="button" data-tab="planejar"><span aria-hidden="true">◎</span>Planejar</button>
+        <button type="button" data-tab="mais"><span aria-hidden="true">☰</span>Mais</button>
+      </nav>
     </main>
   </div>
 
